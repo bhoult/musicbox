@@ -112,6 +112,13 @@ fn fold(d: i32, lo: i32, hi: i32) -> i32 {
     d
 }
 
+/// Choose a nearby octave, keeping the intended degree even at the
+/// edge of an instrument's range. Five degrees make a stretched octave.
+fn landing(d: i32, prev: i32, lo: i32, hi: i32, varied: bool) -> i32 {
+    let near = fold(d, prev - 2, prev + 2);
+    if varied { fold(near, lo, hi) } else { near.clamp(lo, hi) }
+}
+
 /// A section's part, its gongan (Bali: its pokok), irama (1, or 2 where the
 /// balungan's beats are twice as long), and its tempo from its first bar to
 /// its last (the next section's first bar takes the next).
@@ -241,7 +248,15 @@ fn gatra(r: &mut Rng, prev: i32, t: i32, nibani: bool) -> [i32; 4] {
 /// A gongan's balungan: `gatras` of four beats, the seleh moving by small
 /// steps between the pathet's strong tones (at the kenong), the last the
 /// gong tone.
-fn gongan(r: &mut Rng, gatras: usize, home: i32, strong: &[i32], kenong_every: usize, nibani: f32) -> Vec<i32> {
+fn gongan(
+    r: &mut Rng,
+    gatras: usize,
+    home: i32,
+    strong: &[i32],
+    kenong_every: usize,
+    nibani: f32,
+    varied: bool,
+) -> Vec<i32> {
     let mut seleh = vec![0; gatras];
     seleh[gatras - 1] = home;
     let mut prev = home + r.pick(&[0, 1, -1, 2]);
@@ -249,11 +264,11 @@ fn gongan(r: &mut Rng, gatras: usize, home: i32, strong: &[i32], kenong_every: u
         let on_kenong = (k + 1) % kenong_every == 0;
         let want = if on_kenong { r.pick(strong) } else { prev + r.pick(&[1, -1, 2, -2, 0, 1, -1]) };
         // the tone's octave nearest the last
-        *s = fold(want, prev - 2, prev + 2).clamp(-1, 7);
+        *s = landing(want, prev, -1, 7, varied);
         prev = *s;
     }
     // the gong tone in the octave nearest the line
-    let h = fold(home, seleh[gatras.saturating_sub(2)] - 2, seleh[gatras.saturating_sub(2)] + 2).clamp(-1, 7);
+    let h = landing(home, seleh[gatras.saturating_sub(2)], -1, 7, varied);
     seleh[gatras - 1] = h;
     let mut out = Vec::with_capacity(gatras * 4);
     let mut p = h;
@@ -381,7 +396,8 @@ impl Song {
         let nibani = if form == F_LANCARAN { 0.45 } else { 0.15 };
         let home = self.idn.home;
         let n = if form == F_LANCARAN { 3 } else { 2 };
-        self.idn.gongans = (0..n).map(|_| gongan(r, gatras, home, &strong, kenong_every, nibani)).collect();
+        self.idn.gongans =
+            (0..n).map(|_| gongan(r, gatras, home, &strong, kenong_every, nibani, self.opts.varied)).collect();
         // the kendang's patterns
         self.idn.kend =
             [kendang_pattern(r, false, false), kendang_pattern(r, false, false), kendang_pattern(r, false, true)];
@@ -476,9 +492,9 @@ impl Song {
         self.idn.ombak = r.range(5.0, 7.5);
         let home = self.idn.home;
         // the pengawak's pokok (a 16-beat cycle) and the pengecet's (8)
-        let a = gongan(r, 4, home, &[0, 3, 2, 4], 2, 0.0);
-        let b = gongan(r, 2, home, &[0, 3, 2], 1, 0.0);
-        let c = gongan(r, 4, home, &[1, 3, 4], 2, 0.0);
+        let a = gongan(r, 4, home, &[0, 3, 2, 4], 2, 0.0, self.opts.varied);
+        let b = gongan(r, 2, home, &[0, 3, 2], 1, 0.0, self.opts.varied);
+        let c = gongan(r, 4, home, &[1, 3, 4], 2, 0.0, self.opts.varied);
         self.idn.gongans = vec![a, b, c];
         // cengceng accents and the kendang's interlock (wadon 1/2, lanang 3/4/5)
         for k in 0..16 {
@@ -636,7 +652,9 @@ impl Song {
                 st
             }
         };
-        let vloud = if soft { 0.62 } else { 0.8 } * (0.85 + 0.2 * e);
+        let varied = self.opts.varied;
+        let returning = varied && (i * per_bar / nb) % 2 == 1;
+        let level = if soft { 0.62 } else { 0.8 } * (0.85 + 0.2 * e);
         for k in 0..per_bar {
             let j = j0 + k;
             let jj = j % nb;
@@ -647,6 +665,9 @@ impl Song {
             let next = at(jj + 1);
             let next2 = at(jj + 2);
             let gong_beat = jj + 1 == nb;
+            let last_stroke = varied && ending && gong_beat;
+            // The four beats of each gatra lean towards its seleh.
+            let vloud = level * if varied { [0.92, 0.97, 1.0, 1.05][jj as usize % 4] } else { 1.0 };
             let (ken, kem, ketuk, kempyang, gong) = colotomy(form, jj, nb);
             let in_buka = buka && !(last_bar && gong_beat);
             let r = &mut self.rng;
@@ -663,10 +684,12 @@ impl Song {
             }
             // the peking (irama I: the beat's note, then the next's; irama
             // II: each twice) or the gambang's runs in octaves
-            if m & L_ARP != 0 && !in_buka {
+            // Leave the final gong ringing. There is no next cycle to
+            // anticipate on the peking or the gambang.
+            if m & L_ARP != 0 && !in_buka && !last_stroke {
                 if soft {
                     let mut p = if self.idn.gambang == 0 { fold(cur, 5, 10) } else { self.idn.gambang };
-                    let goal = fold(next, p - 2, p + 2).clamp(1, 12);
+                    let goal = landing(next, p, 1, 12, varied);
                     for q in 0..bal {
                         let left = bal - q;
                         let dir = (goal - p).signum();
@@ -696,9 +719,11 @@ impl Song {
             // panerus twice as fast an octave up; into the gong a sekaran
             // walking to the gong tone, struck in octaves) or the gender
             if m & L_KEYS != 0 {
-                if soft {
+                if soft && last_stroke {
+                    note_f(b, st, 0.0, CH_KEYS, tun.pitch(fold(home, 2, 7)), 0.52, 8.0);
+                } else if soft {
                     let mut p = if self.idn.gender == 0 { fold(cur, 2, 7) } else { self.idn.gender };
-                    let goal = fold(next, p - 2, p + 2).clamp(0, 9);
+                    let goal = landing(next, p, 0, 9, varied);
                     for q in 0..bal {
                         let left = bal - q;
                         let dir = (goal - p).signum();
@@ -743,7 +768,15 @@ impl Song {
                         if !buka {
                             for q in 0..bal {
                                 let sq = spread(st0 + q as f32);
-                                let n = if q % 2 == 0 { a } else { c };
+                                // On the repeat, let the high part pass
+                                // through a neighbour of the lower pair.
+                                let n = if returning && q == 2 && (c - a).abs() > 1 {
+                                    a + (c - a).signum()
+                                } else if q % 2 == 0 {
+                                    a
+                                } else {
+                                    c
+                                };
                                 note_f(b, sq, r.range(0.0, h), CH_KEYS, tun.pitch(n + 5), 0.36, 1.5);
                             }
                         }
@@ -791,12 +824,12 @@ impl Song {
                 if kempyang {
                     b.hit(st, r.range(0.0, h), CH_PERC, 1, 0.32);
                 }
-                if soft && (ketuk || kempyang) {
+                if soft && !last_stroke && (ketuk || kempyang) {
                     b.hit(spread(st0 + bal as f32 / 2.0), r.range(0.0, h), CH_PERC, 1, 0.26);
                 }
             }
             // the kecer in the loud lancaran, on the off-beats
-            if m & L_HAT != 0 && !in_buka {
+            if m & L_HAT != 0 && !in_buka && !last_stroke {
                 b.hit(spread(st0 + 2.0), r.range(0.0, h), CH_HAT, HAT_C, 0.32);
                 if r.chance(0.3) {
                     b.hit(spread(st0 + 3.0), r.range(0.0, h), CH_HAT, HAT_C, 0.2);
@@ -816,6 +849,9 @@ impl Song {
             };
             let quiet = if soft { 0.8 } else { 1.0 };
             for (st, &c) in pat.iter().enumerate() {
+                if varied && ending && st as u32 > 16 - bal {
+                    break;
+                }
                 let sp = spread(st as f32);
                 let late = self.rng.range(0.0, h);
                 let v = quiet * if st % 4 == 0 { 0.8 } else { 0.62 };
@@ -873,8 +909,10 @@ impl Song {
             }
         };
         let dyn_ = if suling { 0.55 } else { 0.75 + 0.25 * e };
-        // where the angsel stops the music: the strokes it keeps
-        let stop = |st: u32| angsel && st >= 6 && !matches!(st, 9 | 10 | 12);
+        // During an angsel the byar strokes below take over from
+        // the interlocking parts, including the rests in the final bar.
+        let varied = self.opts.varied;
+        let stop = |st: u32| angsel && st >= 6 && (varied || !matches!(st, 9 | 10 | 12));
         for k in 0..4u32 {
             let j = j0 + k;
             let jj = j % nb;
@@ -904,7 +942,10 @@ impl Song {
                     [1, 0, 1, 0],
                     [-1, 1, -1, 0],
                 ];
-                let f = figs[((jj as usize) * 3 + x.gongan + (d.rem_euclid(5) as usize)) % figs.len()];
+                // Alternate the interlock on successive cycles. Every
+                // pattern lands on the same pokok note.
+                let turn = if varied { cycle as usize % 2 } else { 0 };
+                let f = figs[(jj as usize * 3 + x.gongan + d.rem_euclid(5) as usize + turn) % figs.len()];
                 let tg = fold(t, 3, 9);
                 for (q, &o) in f.iter().enumerate() {
                     let sq = st0 + 1.0 + q as f32;
@@ -965,11 +1006,13 @@ impl Song {
                     let q = fold(t, p - 2, p + 2);
                     note_f(b, st, r.range(0.0, h), CH_LEAD, tun.pitch(p), 0.66 * dyn_, 1.8);
                     let mid = if (q - p).abs() >= 2 { p + (q - p).signum() } else { p + r.pick(&[1, -1]) };
-                    note_f(b, spread(st0 + 2.0), r.range(0.0, h), CH_LEAD, tun.pitch(mid), 0.58 * dyn_, 1.8);
+                    if !varied || !stop(k * 4 + 2) {
+                        note_f(b, spread(st0 + 2.0), r.range(0.0, h), CH_LEAD, tun.pitch(mid), 0.58 * dyn_, 1.8);
+                    }
                 }
             }
             // the gong, kempur and kemong; the kempli on every beat
-            if m & L_DRONE != 0 {
+            if m & L_DRONE != 0 && !(varied && ending && gong) {
                 if gong && !ending {
                     note_f(b, st, 0.0, CH_DRONE, tun.pitch(fold(self.idn.home, -14, -10)), 0.92, 48.0);
                 } else if kempur {
@@ -1756,4 +1799,54 @@ fn sounds_gamelan(r: &mut Rng, s: &mut Synth, style: u8) {
     // their energy above 2 kHz (the bronze's ring is low and long)
     s.m.set_tilt(3.0, -6.0);
     s.m.target = 0.22;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gongan_keeps_the_gong_and_kenong_degrees() {
+        let mut r = Rng::new(17);
+        for home in 0..5 {
+            let strong = [home, (home + 2) % 5];
+            for _ in 0..80 {
+                let g = gongan(&mut r, 8, home, &strong, 2, 0.5, true);
+                for &d in g.iter().skip(7).step_by(8) {
+                    assert!((-1..=7).contains(&d));
+                    assert!(strong.contains(&d.rem_euclid(5)));
+                }
+                assert_eq!(g.last().unwrap().rem_euclid(5), home);
+            }
+        }
+    }
+
+    #[test]
+    fn both_ensembles_leave_the_last_gong_to_ring() {
+        let mut heard = [false; 3];
+        for seed in 0..48 {
+            let mut s = Synth::new(INDONESIAN);
+            let mut song = Song::with(INDONESIAN, seed, &mut s, Opts { varied: true, ..Opts::default() });
+            song.sec = song.plan.len() - 1;
+            let sec = song.plan[song.sec];
+            song.sec_bar = sec.bars - 1;
+            song.idn.irama = song.idn.map[song.sec - 1].irama;
+            song.indonesian_section();
+            let mut ev = Vec::new();
+            let mut b = Bar { t0: 0.0, step: 6000.0, swing: 0.0, lilt: 0.0, lift: 0, ev: &mut ev };
+            song.indonesian(&mut s, &mut b, sec, sec.mask);
+            let gong = song.idn.tun.pitch(fold(song.idn.home, -14, -10));
+            let at = ev
+                .iter()
+                .find_map(|&(at, e)| match e {
+                    Ev::Note { ch, note, .. } if ch as usize == CH_DRONE && note == gong => Some(at),
+                    _ => None,
+                })
+                .expect("last gong");
+            // Allow the players striking together their few ms of spread.
+            assert!(ev.iter().all(|&(t, _)| t <= at + (0.02 * SR) as u64), "seed {seed}");
+            heard[if song.idn.style == IDN_BALI { 0 } else { song.idn.irama as usize }] = true;
+        }
+        assert_eq!(heard, [true; 3]);
+    }
 }

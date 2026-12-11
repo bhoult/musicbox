@@ -850,7 +850,7 @@ impl Song {
             self.sy_comp(b, st, sec, vb, part);
         }
         if m & L_PAD != 0 {
-            self.sy_pads(b, sec);
+            self.pads(b, CH_PAD, 53, 77, 0.5 + 0.2 * sec.energy, false, 1.0);
         }
         if m & L_ARP != 0 {
             self.sy_arp(b, st, sec, vb);
@@ -1272,7 +1272,10 @@ impl Song {
                         continue;
                     }
                     let mut n = 1;
-                    while n < HOLD_MAX && n + k < sec.bars * 2 && self.chord(k + n) == c[hh as usize] {
+                    // The next bar strikes its own bass note. Don't stack
+                    // several copies of the root under a sustained chord.
+                    let limit = if self.opts.varied { 2 * (i + 1) } else { sec.bars * 2 };
+                    while n < HOLD_MAX && n + k < limit && self.chord(k + n) == c[hh as usize] {
                         n += 1;
                     }
                     note(b, &mut self.rng, (hh * half) as f32, rt[hh as usize], 0.8, (n * half) as f32 - 0.5, false);
@@ -1291,7 +1294,10 @@ impl Song {
         let next = self.chord(i * 2 + 2);
         let at = |w: u32| (w >= half) as usize;
         let (lo, hi) = if matches!(st.comp, CP_STRUM | CP_BOSSA | CP_SCRATCH) { (48, 72) } else { (52, 76) };
-        let v = [self.voicing(c[0], lo, hi, &self.keys_v, false), self.voicing(c[1], lo, hi, &self.keys_v, false)];
+        let first = self.voicing(c[0], lo, hi, &self.keys_v, false);
+        let prev = if self.opts.varied { &first } else { &self.keys_v };
+        let second = self.voicing(c[1], lo, hi, prev, false);
+        let v = [first, second];
         self.keys_v = v[1].clone();
         let power = [self.bass_note(c[0], 40), self.bass_note(c[1], 40)];
         let vel = 0.5 + 0.25 * e;
@@ -1458,37 +1464,6 @@ impl Song {
         }
     }
 
-    /// The pad: a chord at each change, voice-led, held until the next.
-    fn sy_pads(&mut self, b: &mut Bar, sec: Sec) {
-        let (bs, i) = (self.bar_steps(), self.sec_bar);
-        let half = bs / 2;
-        let vel = 0.5 + 0.2 * sec.energy;
-        for hh in 0..2u32 {
-            let k = i * 2 + hh;
-            let c = self.chord(k);
-            if !(k == 0 || hh == 0 && i == 0 || self.chord(k - 1) != c) {
-                continue;
-            }
-            let mut n = 1;
-            while n < HOLD_MAX && k + n < sec.bars * 2 && self.chord(k + n) == c {
-                n += 1;
-            }
-            let v = self.voicing(c, 53, 77, &self.pad_v, false);
-            for (j, &note) in v.iter().enumerate() {
-                b.note(
-                    (hh * half) as f32,
-                    0.0,
-                    CH_PAD,
-                    note,
-                    vel * (1.0 - 0.05 * j as f32),
-                    (n * half) as f32 + 1.0,
-                    false,
-                );
-            }
-            self.pad_v = v;
-        }
-    }
-
     /// The arpeggio's bar.
     fn sy_arp(&mut self, b: &mut Bar, st: &Style, sec: Sec, vb: bool) {
         let (bs, beat) = (self.bar_steps(), self.beat_steps());
@@ -1605,7 +1580,6 @@ impl Song {
     /// The tune's bar (the second voice too when it doubles it).
     fn sy_tune(&mut self, b: &mut Bar, st: &Style, part: u8, m: u32, sec: Sec) {
         let (bs, beat) = (self.bar_steps(), self.beat_steps());
-        let half = bs / 2;
         let k = match part {
             PA_CHORUS | PA_DROP => 1,
             PA_BRIDGE | PA_BUILD => 2,
@@ -1617,22 +1591,17 @@ impl Song {
         }
         self.sy.tune_bar += 1;
         let tonic = self.tonic_near(self.lead_center);
-        let i = self.sec_bar;
         let vel = 0.7 + 0.25 * sec.energy;
         let legato = if st.tune == TU_LONG { 1.0 } else { 0.9 };
         let double = if m & L_CTR != 0 { st.second } else { SV_NONE };
         let lift = self.sy.vary.lift;
         let tune = self.tune_now(k);
-        for (j, &n) in tune.iter().enumerate() {
-            if n.step as u32 / bs != pb {
-                continue;
-            }
+        for played in self.melody_bar(&tune, pb, self.ptrans) {
+            let (n, strong, c) = (played.note, played.strong, played.chord);
             let w = n.step as u32 % bs;
-            let c = self.chord(i * 2 + (w >= half) as u32);
-            let strong = (w.is_multiple_of(beat) && (w == 0 || w == half)) || n.len as u32 >= beat;
-            let p = tonic + self.mel_pitch(n.deg + self.ptrans, c, strong);
+            let p = tonic + played.pitch;
             let late = self.rng.range(0.0, self.human);
-            let slide = st.tune == TU_LONG && j > 0 && self.rng.chance(0.3);
+            let slide = st.tune == TU_LONG && played.index > 0 && self.rng.chance(0.3);
             let len = n.len as f32 * legato;
             b.note(w as f32, late, CH_LEAD, p, n.vel * vel, len, slide);
             if lift && strong {
@@ -1641,8 +1610,12 @@ impl Song {
             }
             match double {
                 SV_THIRDS => {
-                    let q = tonic + self.mel_pitch(n.deg + self.ptrans - 2, c, strong);
-                    b.note(w as f32, late + 0.004, CH_BELL, q, n.vel * vel * 0.75, len, false);
+                    let q = if self.opts.varied {
+                        self.below(played.pitch, c, strong)
+                    } else {
+                        self.mel_pitch(n.deg + self.ptrans - 2, c, strong)
+                    };
+                    b.note(w as f32, late + 0.004, CH_BELL, tonic + q, n.vel * vel * 0.75, len, false);
                 }
                 SV_OCTAVE if w.is_multiple_of(beat) || n.len as u32 >= beat => {
                     b.note(w as f32, late, CH_BELL, p + 12, n.vel * vel * 0.7, len.min(beat as f32), false);

@@ -478,6 +478,8 @@ impl Song {
                 let mut mel = ce_part(r, ty, bs as u16, beat as u16, &chords, mode, l, h);
                 if let (Some(n), Some(t)) = (net, ce_net_type(ty)) {
                     mel = ce_net_part(n, t, bs as u16, beat as u16, &chords, mode, k, l, h, dice);
+                } else if self.opts.varied {
+                    phrasing::dance_line(&mut mel, &chords, mode, bs as u16, beat as u16, l, h);
                 }
                 parts.push(CPart { chords, mel });
             }
@@ -620,6 +622,9 @@ impl Song {
                     });
                     p = pitch;
                 }
+            }
+            if self.opts.varied {
+                phrasing::dance_line(&mut v, &part.chords, tune.mode, bs as u16, beat as u16, -3, 15);
             }
             mel.retain(|n| n.step / bs as u16 != bar);
             mel.extend(v);
@@ -825,6 +830,9 @@ impl Song {
             let c = chords[((k * 2) / beats.max(1)) as usize];
             // the open strings: the key's tonic and fifth, low; the chord over them
             let mut v = vec![low, low + 7, low + 12];
+            // voicing() is relative to the set's first key. Follow the
+            // current tune just as the melody and open strings do.
+            let c = if self.opts.varied { Harm { root: c.root + self.ce.tunes[self.ce.cur].key, ..c } } else { c };
             let top = self.voicing(c, low + 14, low + 24, &self.ce.keys_v, false);
             v.extend(top.iter().copied());
             self.ce.keys_v = top;
@@ -1358,6 +1366,55 @@ fn sounds_ce(r: &mut Rng, s: &mut Synth, style: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dance_figures_keep_their_range_and_landings_with_fewer_repeated_notes() {
+        let mut r = Rng::new(0xCE17);
+        let mut total = 0;
+        let (mut before, mut after) = (0, 0);
+        let repeats = |v: &[PNote]| v.windows(2).filter(|w| w[0].pitch == w[1].pitch).count();
+        for ty in [CT_REEL, CT_JIG, CT_HORNPIPE, CT_POLKA, CT_SLIDE, CT_MARCH, CT_MARCH68, CT_STRATHSPEY] {
+            let (bs, beat, _) = ct_meter(ty);
+            for (mode, pools) in [(IONIAN, CE_ION), (1, CE_DOR), (MIXOLYDIAN, CE_MIX), (AEOLIAN, CE_AEO)] {
+                for pool in pools {
+                    for row in pool {
+                        let chords = halves(row);
+                        let mut mel = ce_part(&mut r, ty, bs as u16, beat as u16, &chords, mode, -3, 12);
+                        let orig = mel.clone();
+                        phrasing::dance_line(&mut mel, &chords, mode, bs as u16, beat as u16, -3, 12);
+                        for (n, old) in mel.iter().zip(&orig) {
+                            assert!((-3..=12).contains(&n.pitch));
+                            assert_eq!((n.step, n.len), (old.step, old.len));
+                            if n.len >= beat as u16 {
+                                assert_eq!(n.pitch, old.pitch);
+                            }
+                        }
+                        total += mel.len() - 1;
+                        before += repeats(&orig);
+                        after += repeats(&mel);
+                    }
+                }
+            }
+        }
+        println!("Celtic dance figures: {before} -> {after} repeats in {total} intervals");
+        assert!(after * 2 < before);
+    }
+
+    #[test]
+    fn the_guitar_follows_a_change_of_key_in_a_set() {
+        let mut s = Synth::new(CELTIC);
+        let mut song = Song::with(CELTIC, 7, &mut s, Opts { varied: true, ..Opts::default() });
+        song.ce.tunes[0].key = 2;
+        let tonic = song.root + 2;
+        let mut ev = Vec::new();
+        let mut b = Bar { t0: 0.0, step: song.step_len(), swing: 0.0, lilt: 0.0, lift: 0, ev: &mut ev };
+        song.ce_strum(&mut b, &[parse_harm("I").unwrap(); 2], CT_REEL, 48 + tonic, true, 1.0);
+        assert_eq!(ev.len(), 6);
+        for (_, x) in ev {
+            let Ev::Note { note, .. } = x else { panic!("expected a string") };
+            assert!([0, 4, 7].contains(&(note as i32 - tonic).rem_euclid(12)));
+        }
+    }
 
     /// The rules' parts of each type the tune network knows, for its
     /// statistics against O'Neill's (tools/neural/tunes.py's `part_stats`):

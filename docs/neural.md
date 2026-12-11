@@ -75,7 +75,7 @@ Celtic's reels, jigs, hornpipes, marches and airs are written eight bars at a ti
 
 **What it learned from:** 1,061 tunes from *O'Neill's Music of Ireland* (Chicago, 1903), as the volunteers of the O'Neill's Project transcribed it into ABC (GPL-2.0-or-later, with credit to the transcribers). Validated on a held-out tenth: 0.30 nats a note for the length and 1.12 for the pitch, against 0.57 and 1.91 for a bigram on the note before. [`tools/neural/TUNES.md`](../tools/neural/TUNES.md) has the credits, the licence, which tunes, and how the ABC became training parts. No data from The Session was used: its licence forbids processing it with language models or their tools.
 
-**Against the rules,** on the same statistics, compared with the held-out tenth of O'Neill's tunes (the network's parts written over those tunes' chords, the rules' over chords of their own, 170 tunes of each type):
+**Against the original rules** (`--variety less`, before the two-bar phrasing pass), compared with the held-out tenth of O'Neill's tunes (the network's parts written over those tunes' chords, the rules' over chords of their own, 170 tunes of each type):
 
 | type | source | steps | skips | leaps | repeats | range | ends on tonic | downbeat chord tone | interval distance | rhythm distance |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -106,7 +106,7 @@ Celtic's reels, jigs, hornpipes, marches and airs are written eight bars at a ti
 
 Steps, skips, leaps and repeats are the shares of the intervals between notes (a second; a third or fourth; wider; the same note again). Range is in semitones. The two distances are summed absolute differences from O'Neill's distributions of intervals and of note lengths by place in the bar: lower is closer. Summed over the part types, the network's interval distance is 0.85 and the rules' 2.38; for rhythm, 0.55 and 1.72.
 
-The rules repeat the same note about a third of the time, where real tunes do so 5 to 14% of the time, and they leap by a third or fourth half as often. The network gets both about right. Where it falls short: it puts a chord tone on the downbeat a little less often than O'Neill (89 to 93% against 95 to 98%; the rules always do), it spans a smaller range, and it ends a part on the tonic less reliably.
+The original rules repeat the same note about a third of the time, where real tunes do so 5 to 14% of the time, and they leap by a third or fourth half as often. The network gets both about right. Where it falls short: it puts a chord tone on the downbeat a little less often than O'Neill (89 to 93% against 95 to 98%; the rules always do), it spans a smaller range, and it ends a part on the tonic less reliably.
 
 **The same tune everywhere:** the network's arithmetic is written out in tunes.rs, with an `exp` of its own, so a seed writes the same tune on the desktop and in the browser. A test checks its logits against PyTorch's to 1e-4 (`models/tunes_celtic.check`).
 

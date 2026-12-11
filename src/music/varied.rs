@@ -262,10 +262,23 @@ impl Song {
 
     /// The tune `k` of the piece as this section plays it.
     pub(super) fn tune_now(&self, k: usize) -> Vec<MNote> {
-        match &self.sy.vary.tune {
+        let mut tune = match &self.sy.vary.tune {
             Some((of, v)) if *of == k => v.clone(),
             _ => self.sy.tunes[k].clone(),
+        };
+        if self.opts.varied && self.style().tune == TU_SONG {
+            // sy_cell leaves the last beat free of attacks. Release the
+            // preceding note too, so the answering voice can use that rest.
+            // The eighth bar's cadence is held to the end.
+            let cell = 2 * self.bar_steps() as u16;
+            for n in &mut tune {
+                if n.step < 3 * cell {
+                    let left = cell - n.step % cell;
+                    n.len = n.len.min(left.saturating_sub(self.beat_steps() as u16).max(1));
+                }
+            }
         }
+        tune
     }
 
     /// The pool of an older genre's progressions: techno's with more for

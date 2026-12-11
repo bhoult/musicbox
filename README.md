@@ -287,27 +287,39 @@ Four settings change how the music is made. Each is in every interface: a key in
 | tunes | rules, network | M | `--net-tunes` |
 | instruments | synth, recorded, network | I | `--voices synth\|recorded\|network` |
 
-- **More variety:** what a song has to draw on besides its style's own, so that a genre's songs are less alike and a song changes more as it goes (`src/music/varied.rs`). It is how songs are written unless less is asked for; an id says which with its `v`, so every id from before still plays the song it named: the same notes, form and settings (on the synthesiser, the same bytes; on the recordings it is played by the guitars and basses there are now). An id from before plays its own song so and no more: the next run of songs (NEXT SONG, another genre or drummer) is written the listener's way again, which is with more variety unless LESS was chosen. For the sixteen genres from classical on, a piece draws:
+- **More variety:** what a song has to draw on besides its style's own, so that a genre's songs are less alike and a song changes more as it goes (`src/music/varied.rs`). This is the default. An id with `v` uses the current composer, so a favorite saved before the phrasing changes may sound different. An id without `v` uses the original rules. The next run of songs (NEXT SONG, another genre or drummer) uses the listener’s own variety setting again. For the sixteen genres from classical on, a piece draws:
   - its drums: the style's lines, or one of 34 pairs written for the styles, any plain line maybe another of its kind (a kick, a backbeat with ghost notes, hats to suit the tempo, a ride, a shaker); each fill one of four shapes; and on the odd bars of a section a turn of the beat (a kick more, a ghost on the snare, the hats resting, a kick left out);
   - who plays some of its parts (41 styles have other players for one to four of them, each brought to the level of the one it stands in for), and how its bass, chords, arpeggio and second voice go, from one or two other ways that suit the style;
   - its chords from longer lists (every list at least four rows; 112 were added), the three rows a dozen styles shared half as often;
   - its form's turns: a long first verse or a half second one, a longer intro, a build or a breath before the last choruses, those choruses a key up or opening without their drums, a part sitting out half a section;
   - and its tunes as they come round: a verse or chorus come again has a cell written anew or its close changed, a hook is no longer one bar eight times, and the last choruses may double the tune an octave up.
 
-  Of the first twelve, the western's and the space opera's themes are not stated the same way twice (the duel and the lament also get a second progression), and techno has more chords by mode; the other nine are as they were. Over 40 songs a genre, less against more (`cargo test --release variety_table -- --ignored --nocapture`):
+  **Phrasing.** For these genres and for synthwave, lo-fi, ambient and techno, the composer fits a whole figure to its chords at once (`src/music/phrasing.rs`). Strong notes land on chord tones. The notes between them can move through the scale, following the rise and fall of the motif. Long notes favor pitches shared by both chords at a change. A sung line leaves room for an answer before its next phrase.
+
+  The Celtic rules use the same approach on short notes, keeping the rhythm and the long notes where the tune settles. Across eight dance types the share of repeated pitches fell from 34% to 9% (`cargo test --release dance_figures -- --nocapture`). The guitar changes key with each tune in a set.
+
+  Polka, tavern, ska and mariachi keep the shape of returning phrases as their chords change. Polka runs turn at the edge of the player's range, and the tuba walks into the next strain's opening note. Tavern cuts and rolls use the local scale. In a jig the answering instrument waits for all three eighths of the first beat.
+
+  In first-wave ska the guitar, organ and piano follow the horns' and drums' shuffle. The lower horns leave room for changes in the lead on a repeat. Mariachi violins and trumpets build toward the third bar of a phrase, ease off for the answer and settle their long harmonies on chord tones.
+
+  Gamelan uses the ensemble's own tuning. The Javanese parts lean into the fourth beat and vary the high bonang on repeats. Balinese players change their interlocking pattern on alternate cycles. Both ensembles end together and let the final gong ring.
+
+  The western and space opera vary the return of a theme, and the duel and lament have a second progression. The strings follow changes of meter, including a short or long bar in the middle of a phrase. Techno has more chords by mode.
+
+  Over 40 songs a genre, less against more (`cargo test --release variety_table -- --ignored --nocapture`):
 
   | genre | different drum bars | chord progressions | bands | bars a song repeats |
   | --- | --- | --- | --- | --- |
   | rock | 21 → 431 | 20 → 28 | 5 → 19 | 7% → 7% |
-  | 60s | 35 → 637 | 20 → 25 | 10 → 33 | 8% → 2% |
-  | 70s | 26 → 256 | 22 → 29 | 18 → 30 | 15% → 5% |
-  | 80s | 25 → 230 | 19 → 27 | 27 → 33 | 7% → 6% |
+  | 60s | 35 → 639 | 20 → 25 | 10 → 33 | 8% → 2% |
+  | 70s | 26 → 253 | 22 → 29 | 18 → 27 | 15% → 5% |
+  | 80s | 25 → 233 | 19 → 27 | 27 → 33 | 7% → 6% |
   | 90s | 27 → 300 | 19 → 26 | 11 → 26 | 24% → 14% |
   | 2000s | 33 → 320 | 14 → 22 | 13 → 19 | 26% → 13% |
-  | 2010s | 27 → 123 | 15 → 22 | 14 → 28 | 31% → 20% |
-  | 2020s | 25 → 135 | 21 → 28 | 23 → 33 | 9% → 4% |
+  | 2010s | 27 → 124 | 15 → 22 | 14 → 28 | 31% → 20% |
+  | 2020s | 25 → 136 | 21 → 28 | 23 → 32 | 9% → 4% |
   | kenyan | 23 → 250 | 16 → 22 | 4 → 16 | 9% → 7% |
-  | elevator | 19 → 124 | 10 → 11 | 13 → 28 | 5% → 3% |
+  | elevator | 19 → 122 | 10 → 11 | 13 → 28 | 5% → 3% |
   | corporate | 21 → 161 | 10 → 15 | 15 → 31 | 14% → 6% |
   | worship | 17 → 147 | 11 → 14 | 22 → 29 | 15% → 8% |
   | praise | 32 → 333 | 17 → 26 | 14 → 31 | 9% → 3% |
@@ -315,9 +327,9 @@ Four settings change how the music is made. Each is in every interface: a key in
   | orchestra | 4 → 18 | 19 → 21 | 25 → 31 | 15% → 11% |
   | yoga | 3 → 4 | 16 → 20 | 19 → 27 | 22% → 11% |
 
-  Tempo ranges, drum kits and the songs' loudness (within 0.7 dB) are as they were.
+  Both settings use the same tempo ranges and drum kits.
 - **Optimised tuning:** each genre's mix as an optimiser set it, so that its songs sound more like the genre's real recordings to the taggers that checked them ([below](#checked-against-real-music)): each channel's level and stereo width, the low and high shelves, the reverb, the tempo (within 12%), the swing, and how late the hits come. The notes stay as written. Six genres have a setting: ambient, techno, lo-fi, ska, gamelan and starconflict. The other 22 play as written either way, and a mix takes the setting of its first genre. The taggers turned out to like a brighter, more melody-forward mix than the recordings have, so a setting was kept only where the songs' loudness and brightness, measured directly, stayed near the recordings'.
-- **Network tunes:** celtic's reels, jigs, hornpipes, marches and airs written by a small network (a GRU, 0.8 MB) that learned 1,061 tunes from O'Neill's *Music of Ireland* (1903), as the O'Neill's Project transcribed them. The rest of the piece (its chords, form and instruments) is the rules' either way, so only the tunes change. On the statistics of real tunes, the network's are much closer than the rules': the rules repeat the same note a third of the time, where O'Neill's tunes do so 5 to 14% of the time. Other genres keep their rules' tunes.
+- **Network tunes:** celtic's reels, jigs, hornpipes, marches and airs written by a small network (a GRU, 0.8 MB) that learned 1,061 tunes from O'Neill's *Music of Ireland* (1903), as the O'Neill's Project transcribed them. The rest of the piece (its chords, form and instruments) is the rules' either way, so only the tunes change. The [network comparison](docs/neural.md) uses the original rules (LESS). Other genres keep their rules' tunes.
 - **Network instruments:** 18 held-note instruments (violin, violins, violas, cellos, contrabass, trumpet, trombone, horn, tuba, tenor sax, flute, clarinet, oboe, bassoon, recorder, ocarina and harmonica, with trumpet both held and with vibrato) played by small networks in the manner of DDSP. 250 times a second, a network of 234 KB gives a note's loudness, how it is shared among 48 harmonics, its noise in 16 bands and its vibrato, and oscillators and filtered noise play that. Each learned from its own recordings and plays within half a dB of their level. Everything else plays from the recordings, so the networks need them installed. SYNTH is the synthesiser alone, as `--no-samples` has it.
 
 The networks run on the CPU in musicbox's own code, in the window and the browser alike. They are in `models/`; `MUSICBOX_MODELS=DIR` reads them from another directory. How each was made, and what it measured: [docs/neural.md](docs/neural.md).
@@ -353,7 +365,7 @@ uv run tools/validate/balance.py             # the band styles' balance, a chann
 
 | file | contents |
 | --- | --- |
-| `src/music.rs`, `src/music/` | the composer, the synthesiser and the player (fleece's); the later genres each in a file of their own; the styled genres' composer (`styled.rs`) and their styles (`styles.rs`); what a song written with more variety draws on (`varied.rs`) |
+| `src/music.rs`, `src/music/` | the composer, the synthesiser and the player (fleece's); the later genres each in a file of their own; the styled genres' composer (`styled.rs`) and their styles (`styles.rs`); what a song written with more variety draws on (`varied.rs`) and how it fits a melody to the chords (`phrasing.rs`) |
 | `src/samples.rs` | the sampler: SoundFont and multisample loading (fleece's) |
 | `src/tap.rs` | what the player hands the displays: the last second of sound and what is playing |
 | `src/spectrum.rs` | the equalizer's FFT and bars |

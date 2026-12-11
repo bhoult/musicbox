@@ -353,12 +353,7 @@ impl Term {
         };
         l.push(&voices, lit(o.voices != music::Voices::Recorded));
         l.push("  w variety ", "2");
-        let variety = match (o.varied, music::has_variety(st.id())) {
-            (false, _) => "less",
-            (true, true) => "more",
-            (true, false) => "more (no more for this genre yet)",
-        };
-        l.push(variety, lit(!o.varied));
+        l.push(if o.varied { "more" } else { "less" }, lit(!o.varied));
         lines.push(l);
 
         let text: String = lines.iter().map(|l| l.out.as_str()).collect::<Vec<_>>().join("\n");

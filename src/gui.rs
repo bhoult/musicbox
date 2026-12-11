@@ -1654,11 +1654,7 @@ fn made_groups(st: &State) -> [(&'static str, &'static str, &'static str, Vec<Ch
             (false, false) => format!("Celtic has one alone: {g} keeps to the rules."),
         }
     );
-    let varied = music::has_variety(id);
-    let variety = format!(
-        "Each song has more to draw on: other beats, chords and players for its genre, tunes that change as they come round, parts that sit out a phrase, a last chorus a key up. {}",
-        if varied { format!("{g} has more.") } else { format!("{g} has no more yet: its songs are as they were.") }
-    );
+    let variety = "Every genre has its own variations. Tunes can change as they come round, players can trade phrases, and some styles draw on extra beats, chords and instruments.".into();
     let groups: [(&str, &str, &str, Vec<Choice>); 4] = [
             (
                 "VARIETY",
@@ -1671,7 +1667,7 @@ fn made_groups(st: &State) -> [(&'static str, &'static str, &'static str, Vec<Ch
                         false,
                         "Each genre's songs as they were first written: a style keeps one beat, one band and a short list of chords. A song's id without a V among its letters is one of these.".into(),
                     ),
-                    ("MORE", music::Opts { varied: true, ..o }, varied, variety),
+                    ("MORE", music::Opts { varied: true, ..o }, true, variety),
                 ],
             ),
             (
