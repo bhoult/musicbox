@@ -227,6 +227,369 @@ impl Song {
     }
 }
 
+/// Idiomatic one-bar rhythmic cells (16th-step attack positions) by meter
+/// (`bs`, `beat`), melodic kind, and density. Choosing from musical figures
+/// instead of rolling every 16th independently gives phrases rhythmic unity
+/// and avoids stray 16th-note jitter.
+fn bar_rhythm(r: &mut Rng, bs: u32, beat: u32, density: f32, kind: u8) -> Vec<u32> {
+    let pool: &[&[u32]] = match (bs, beat, kind) {
+        (16, 4, TU_LONG) => &[&[0, 8], &[0, 6, 10], &[0, 6, 12], &[2, 8], &[0, 4, 10], &[0, 10]],
+        (16, 4, TU_CLASSIC) if density >= 0.5 => &[
+            &[0, 4, 6, 8, 10, 12],
+            &[0, 2, 4, 6, 8, 12],
+            &[0, 6, 8, 10, 12, 14],
+            &[0, 4, 8, 10, 12, 14],
+            &[0, 2, 4, 8, 10, 12],
+            &[0, 3, 4, 6, 8, 12],
+        ],
+        (16, 4, TU_CLASSIC) => {
+            &[&[0, 4, 8, 12], &[0, 6, 8, 12], &[0, 4, 6, 8, 12], &[0, 4, 8, 10, 12], &[0, 2, 4, 8, 12]]
+        }
+        (16, 4, TU_HOOK) => &[
+            &[0, 3, 6, 10],
+            &[0, 2, 6, 8, 12],
+            &[0, 3, 6, 8, 12],
+            &[0, 4, 6, 10, 12],
+            &[2, 6, 8, 10],
+            &[0, 3, 6, 10, 14],
+        ],
+        (16, 4, _) if density < 0.36 => {
+            &[&[0, 6, 10], &[0, 4, 10], &[2, 6, 10], &[0, 6, 8, 12], &[0, 3, 6, 10], &[4, 8, 12]]
+        }
+        (16, 4, _) if density >= 0.55 => &[
+            &[0, 3, 6, 8, 10, 14],
+            &[0, 2, 4, 7, 10, 12],
+            &[0, 2, 6, 8, 10, 12],
+            &[0, 4, 6, 8, 11, 14],
+            &[2, 4, 6, 8, 10, 14],
+            &[0, 3, 6, 8, 12, 14],
+        ],
+        (16, 4, _) => &[
+            &[0, 3, 6, 8, 10],
+            &[0, 2, 4, 7, 10],
+            &[2, 4, 6, 8, 12],
+            &[0, 4, 6, 8, 12],
+            &[0, 3, 6, 10],
+            &[0, 4, 7, 10, 12],
+            &[0, 2, 6, 8, 12],
+        ],
+        (12, 4, TU_LONG) => &[&[0, 6], &[0, 8], &[0, 4, 8], &[2, 8]],
+        (12, 4, _) => &[&[0, 4, 6, 8], &[0, 6, 8, 10], &[0, 4, 8], &[0, 2, 4, 8], &[0, 2, 4, 6, 8], &[0, 6, 8]],
+        (12, 6, TU_LONG) => &[&[0, 6], &[0, 4, 6], &[0, 6, 10]],
+        (12, 6, _) => &[&[0, 4, 6, 10], &[0, 2, 4, 6, 10], &[0, 6, 8, 10], &[0, 4, 6], &[0, 2, 4, 6]],
+        (24, 6, TU_LONG) => &[&[0, 12], &[0, 6, 12], &[0, 10, 12, 18]],
+        (24, 6, _) => &[
+            &[0, 4, 6, 10, 12, 18],
+            &[0, 6, 10, 12, 16, 18],
+            &[0, 4, 6, 12, 16, 18],
+            &[2, 6, 10, 12, 18],
+            &[0, 6, 12, 16, 20],
+        ],
+        (8, 4, _) => &[&[0, 2, 4, 6], &[0, 3, 4, 6], &[0, 2, 4], &[0, 4, 6]],
+        _ => {
+            let mut v = Vec::new();
+            for st in (0..bs).step_by(2) {
+                if st == 0 || r.chance((density * 1.1).clamp(0.25, 0.8)) {
+                    v.push(st);
+                }
+            }
+            return v;
+        }
+    };
+    let mut on = r.pick(pool).to_vec();
+    // Subtle rhythmic variation: occasionally drop one weak note or add a pickup.
+    if on.len() > 3 && r.chance(0.25) {
+        let k = 1 + r.below(on.len() - 1);
+        on.remove(k);
+    } else if bs >= 12 && kind != TU_LONG && r.chance(0.2) {
+        let pickup = bs - 2;
+        if !on.contains(&pickup) && on.last().is_none_or(|&s| s + 2 <= pickup) {
+            on.push(pickup);
+        }
+    }
+    on
+}
+
+/// Nearest multiple of 7 (tonic) to `deg` within `[lo, hi]`.
+fn tonic_in(deg: i32, lo: i32, hi: i32) -> i32 {
+    let mut t = (deg as f32 / 7.0).round() as i32 * 7;
+    if t > hi {
+        t -= 7;
+    }
+    if t < lo {
+        t += 7;
+    }
+    t.clamp(lo, hi)
+}
+
+/// A motif cell of `bars` bars (1 or 2) with a musical rhythm and an explicit
+/// melodic contour arch between `start_deg`, `peak_deg` (at `peak_at` of the
+/// cell), and `end_deg`. When `cadence` is true, the last note lands long on
+/// `end_deg` approached by step from the penultimate note.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn arch_cell(
+    r: &mut Rng,
+    bars: u32,
+    bs: u32,
+    beat: u32,
+    density: f32,
+    lo: i32,
+    hi: i32,
+    cadence: bool,
+    kind: u8,
+    start_deg: i32,
+    peak_deg: i32,
+    end_deg: i32,
+) -> Vec<MNote> {
+    let steps = bars * bs;
+    let mut on = bar_rhythm(r, bs, beat, density, kind);
+    if bars == 2 {
+        let bar2 = if cadence {
+            // Cadence bar: brief lead-in, then the long resolution on the half bar.
+            let half = bs / 2;
+            let mut b2: Vec<u32> = on.iter().copied().filter(|&s| s < half).collect();
+            if b2.is_empty() {
+                b2.push(0);
+            }
+            // Keep at most 3 lead-in notes so the cadence feels poised.
+            if b2.len() > 3 {
+                b2.truncate(3);
+            }
+            b2.push(half);
+            b2
+        } else if r.chance(0.55) {
+            // Rhythmic echo of bar 1 with a calmer ending.
+            let mut b2 = on.clone();
+            if b2.len() > 3 {
+                b2.pop();
+            }
+            b2
+        } else {
+            bar_rhythm(r, bs, beat, density * 0.9, kind)
+        };
+        on.extend(bar2.into_iter().map(|s| bs + s));
+    }
+    if kind == TU_SONG && !cadence && on.len() > 2 {
+        on.retain(|&s| s + beat < steps);
+    }
+    if cadence {
+        let end = steps.saturating_sub(bs / 2);
+        on.retain(|&s| s < end);
+        on.push(end.max(on.last().map_or(0, |&s| s + 1)));
+    }
+    if on.is_empty() {
+        on.push(0);
+    }
+    let n = on.len();
+    let peak_pos = r.range(0.45, 0.72);
+    let mut deg = start_deg.clamp(lo, hi);
+    let mut last_iv = 0i32;
+    let mut notes = Vec::with_capacity(n);
+    for (k, &st) in on.iter().enumerate() {
+        if k > 0 {
+            let pos = st as f32 / steps.max(1) as f32;
+            let goal = if pos <= peak_pos {
+                let t = (pos / peak_pos.max(0.05)).clamp(0.0, 1.0);
+                start_deg as f32 + (peak_deg - start_deg) as f32 * t
+            } else {
+                let t = ((pos - peak_pos) / (1.0 - peak_pos).max(0.05)).clamp(0.0, 1.0);
+                peak_deg as f32 + (end_deg - peak_deg) as f32 * t
+            };
+            let diff = goal.round() as i32 - deg;
+            let mut iv = if k + 1 == n && cadence {
+                end_deg.clamp(lo, hi) - deg
+            } else if k + 2 == n && cadence {
+                // Stepwise approach into the final cadence note (from 1 or 2 above/below).
+                let target = end_deg.clamp(lo, hi);
+                let approach = if deg >= target { target + 1 } else { target - 1 };
+                let approach = if approach == target || approach < lo || approach > hi {
+                    if target + 1 <= hi { target + 1 } else { target - 1 }
+                } else {
+                    approach
+                };
+                (approach - deg).clamp(-3, 3)
+            } else if last_iv.abs() >= 3 {
+                // Recover from a leap by a gentle step in the opposite direction.
+                -last_iv.signum() * r.pick(&[1, 1, 2])
+            } else if diff == 0 {
+                r.pick(&[0, 1, -1, 1, -1])
+            } else {
+                let step = match diff.abs() {
+                    1 => 1,
+                    2 => r.pick(&[1, 2, 2]),
+                    _ => r.pick(&[1, 2, 2, 3]),
+                };
+                diff.signum() * step
+            };
+            if deg + iv > hi || deg + iv < lo {
+                iv = -iv.signum();
+            }
+            deg = (deg + iv).clamp(lo, hi);
+            last_iv = iv;
+        }
+        let next = on.get(k + 1).copied().unwrap_or(steps);
+        let mut len = (next - st).max(1);
+        if len > 2 && kind != TU_LONG && !(cadence && k + 1 == n) && r.chance(0.22) {
+            len = (len * 3 / 4).max(1);
+        }
+        let w = st % bs;
+        let met = if w == 0 {
+            1.0
+        } else if w.is_multiple_of(beat) {
+            0.85
+        } else if w.is_multiple_of(2) {
+            0.55
+        } else {
+            0.35
+        };
+        let vel = (0.70 + 0.25 * met + r.range(-0.05, 0.05)).clamp(0.45, 1.0);
+        notes.push(MNote { step: st as u16, len: len as u16, deg, vel });
+    }
+    if cadence && let Some(last) = notes.last_mut() {
+        let target = end_deg.clamp(lo, hi);
+        last.deg = target;
+        last.len = (steps - last.step as u32).max(1) as u16;
+        // Guarantee the penultimate note approaches the cadence smoothly by step.
+        if notes.len() >= 2 {
+            let pen = notes.len() - 2;
+            let d = notes[pen].deg - target;
+            if d == 0 || d.abs() > 2 {
+                let step_dir = if d >= 0 { 1 } else { -1 };
+                let p = if (lo..=hi).contains(&(target + step_dir)) {
+                    target + step_dir
+                } else {
+                    (target - step_dir).clamp(lo, hi)
+                };
+                notes[pen].deg = p;
+            }
+        }
+    }
+    notes
+}
+
+/// An eight-bar period with motivic coherence and a clear phrase arch:
+/// `A` (statement), `A'` (sequenced answer to half cadence), `B` (climax
+/// development), `C` (consequent resolving by step to the tonic).
+pub(super) fn arch_melody(r: &mut Rng, bs: u32, beat: u32, density: f32, lo: i32, hi: i32, kind: u8) -> Vec<MNote> {
+    let mid = (lo + hi) / 2;
+    let home = tonic_in(mid, lo, hi);
+    let half_cad = if home + 4 <= hi { home + 4 } else { (home - 3).clamp(lo, hi) };
+    let start = r.pick(&[home, home + 2, home + 4]).clamp(lo, hi);
+    let peak_a = (start + r.pick(&[2, 3, 4])).min(hi - 1).max(lo + 1);
+    let peak_b = (hi - r.pick(&[0, 1])).max(peak_a);
+    let cell = |r: &mut Rng, d: f32, cad: bool, s: i32, p: i32, e: i32| {
+        arch_cell(r, 2, bs, beat, d, lo, hi, cad, kind, s, p, e)
+    };
+    let cells: Vec<Vec<MNote>> = match kind {
+        TU_CLASSIC => {
+            let a = cell(r, density, false, start, peak_a, (start + 2).clamp(lo, hi));
+            let half = cell(r, density * 0.85, true, a.last().map_or(start, |n| n.deg), peak_a + 1, half_cad);
+            let close = cell(r, density * 0.85, true, a.last().map_or(start, |n| n.deg), peak_b, home);
+            vec![a.clone(), half, a, close]
+        }
+        TU_HOOK => return arch_hook(r, bs, beat, density, lo, hi),
+        _ => {
+            let end_a = r.pick(&[home + 2, home + 4, home + 1]).clamp(lo, hi);
+            let a = cell(r, density, false, start, peak_a, end_a);
+            let shift = r.pick(&[1, 2, -1, -2]);
+            let mut a2 = moved(&a, shift, lo, hi);
+            // Shape A's ending toward an open half-cadence landing.
+            if let Some(last) = a2.last_mut() {
+                last.deg = half_cad;
+            }
+            if a2.len() >= 2 {
+                let pen = a2.len() - 2;
+                let dir = if a2[pen].deg >= half_cad { 1 } else { -1 };
+                a2[pen].deg = (half_cad + dir).clamp(lo, hi);
+            }
+            let b_start = (half_cad + r.pick(&[0, 1, -1])).clamp(lo, hi);
+            let b_end = (home + r.pick(&[2, 3, 4])).clamp(lo, hi);
+            let db = (density * r.range(0.85, 1.2)).min(0.95);
+            let b = cell(r, db, false, b_start, peak_b, b_end);
+            let c_start = b.last().map_or(b_end, |n| n.deg);
+            let c = cell(r, density * 0.82, true, c_start, (c_start + 1).min(hi), home);
+            vec![a, a2, b, c]
+        }
+    };
+    let mut v = Vec::new();
+    for (k, c) in cells.iter().enumerate() {
+        v.extend(c.iter().map(|n| MNote { step: n.step + (2 * bs * k as u32) as u16, ..*n }));
+    }
+    v
+}
+
+/// An eight-bar melodic hook built from a tight 1-bar rhythmic motif with
+/// call-and-response contour variation and a clean final resolution.
+pub(super) fn arch_hook(r: &mut Rng, bs: u32, beat: u32, density: f32, lo: i32, hi: i32) -> Vec<MNote> {
+    let home = tonic_in((lo + hi) / 2, lo, hi);
+    let start = r.pick(&[home, home + 2, home + 4]).clamp(lo, hi);
+    let peak = (start + r.pick(&[2, 3])).min(hi);
+    let h = arch_cell(r, 1, bs, beat, density, lo, hi, false, TU_HOOK, start, peak, (start + 1).clamp(lo, hi));
+    let by = r.pick(&[1, -1, 2, -2]);
+    let mut ans = moved(&h, by, lo, hi);
+    if let Some(last) = ans.last_mut() {
+        last.deg = (home + 4).clamp(lo, hi);
+    }
+    let mut end = h.clone();
+    for n in end.iter_mut().rev().take(2) {
+        n.deg = (n.deg + r.pick(&[-1, 1, 2])).clamp(lo, hi);
+    }
+    let mut close = h.clone();
+    if let Some(last) = close.last_mut() {
+        last.deg = home;
+        last.len = (bs - last.step as u32).max(1) as u16;
+    }
+    if close.len() >= 2 {
+        let pen = close.len() - 2;
+        close[pen].deg = if close[pen].deg >= home { (home + 1).min(hi) } else { (home - 1).max(lo) };
+    }
+    let bars = [&h, &ans, &h, &end, &h, &ans, &h, &close];
+    let mut v = Vec::new();
+    for (k, bar) in bars.iter().enumerate() {
+        v.extend(bar.iter().map(|n| MNote { step: n.step + (bs * k as u32) as u16, ..*n }));
+    }
+    v
+}
+
+/// A sixteen-bar song melody (two balanced eight-bar periods) for synthwave,
+/// lo-fi and ambient: `A A' B half | A2 A_climax D full`.
+pub(super) fn arch_melody_16(r: &mut Rng, density: f32, lo: i32, hi: i32, kind: u8) -> Vec<MNote> {
+    let mid = (lo + hi) / 2;
+    let home = tonic_in(mid, lo, hi);
+    let half_cad = if home + 4 <= hi { home + 4 } else { (home - 3).clamp(lo, hi) };
+    let start = r.pick(&[home, home + 2, home + 4]).clamp(lo, hi);
+    let peak1 = (start + r.pick(&[2, 3, 4])).min(hi - 1).max(lo + 1);
+    let peak2 = hi.max(peak1);
+    let cell =
+        |r: &mut Rng, d: f32, cad: bool, s: i32, p: i32, e: i32| arch_cell(r, 2, 16, 4, d, lo, hi, cad, kind, s, p, e);
+    let a = cell(r, density, false, start, peak1, (home + 2).clamp(lo, hi));
+    let mut a2 = moved(&a, r.pick(&[1, 2, -1]), lo, hi);
+    if let Some(n) = a2.last_mut() {
+        n.deg = (n.deg + r.pick(&[-1, 1, 2])).clamp(lo, hi);
+    }
+    let db = (density * r.range(0.85, 1.2)).min(0.95);
+    let b = cell(r, db, false, a2.last().map_or(start, |n| n.deg), peak1 + 1, (half_cad + 1).min(hi));
+    let c = cell(r, density * 0.8, true, b.last().map_or(half_cad, |n| n.deg), (half_cad + 2).min(hi), half_cad);
+    // Second period: motif returns, pushes to the song's highest climax, then resolves home.
+    let a3 = moved(&a, r.pick(&[0, 1, 2]), lo, hi);
+    let climax =
+        cell(r, (density * 1.1).min(0.95), false, a3.last().map_or(peak1, |n| n.deg), peak2, (peak2 - 2).max(lo));
+    let d = cell(
+        r,
+        density * 0.9,
+        false,
+        climax.last().map_or(peak1, |n| n.deg),
+        (peak1 + 1).min(hi),
+        (home + 2).clamp(lo, hi),
+    );
+    let e = cell(r, density * 0.78, true, d.last().map_or(home + 2, |n| n.deg), (home + 3).min(hi), home);
+    let mut v = Vec::new();
+    for (k, c) in [&a, &a2, &b, &c, &a3, &climax, &d, &e].iter().enumerate() {
+        v.extend(c.iter().map(|n| MNote { step: n.step + 32 * k as u16, ..*n }));
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +764,135 @@ mod tests {
                 _ => panic!("chord off the half bar"),
             }
         }
+    }
+
+    #[test]
+    fn arch_melodies_stay_in_range_and_approach_cadences_by_step() {
+        let mut r = Rng::new(2026);
+        for &(bs, beat) in &[(16u32, 4u32), (12, 4), (12, 6), (24, 6), (8, 4)] {
+            for kind in [TU_SONG, TU_CLASSIC, TU_LONG, TU_HOOK] {
+                let (lo, hi) = (-2, 9);
+                for _ in 0..8 {
+                    let mel = arch_melody(&mut r, bs, beat, 0.5, lo, hi, kind);
+                    assert!(!mel.is_empty());
+                    for w in mel.windows(2) {
+                        assert!(w[0].step < w[1].step, "strictly ordered");
+                        assert!(w[0].step + w[0].len <= w[1].step, "no self-overlap");
+                    }
+                    for n in &mel {
+                        assert!((lo..=hi).contains(&n.deg), "in range: {}", n.deg);
+                        assert!((n.step + n.len) as u32 <= 8 * bs, "within 8 bars");
+                        assert!((0.1..=1.0).contains(&n.vel));
+                    }
+                    if mel.len() >= 2 {
+                        let last = mel[mel.len() - 1];
+                        let pen = mel[mel.len() - 2];
+                        let d = (last.deg - pen.deg).abs();
+                        assert!((1..=2).contains(&d), "stepwise cadence approach: {} -> {}", pen.deg, last.deg);
+                    }
+                }
+            }
+        }
+        let m16 = arch_melody_16(&mut r, 0.5, -2, 9, TU_SONG);
+        assert!(m16.len() >= 16 && m16.last().is_some_and(|n| n.step + n.len <= 256));
+    }
+
+    #[test]
+    fn smooth_voicing_leads_across_mixed_chord_sizes() {
+        // Moving from a C major triad to an Fmaj7 and G9: smooth mode keeps
+        // voice motion compact instead of jumping to a distant inversion.
+        let c_maj = [0, 4, 7];
+        let f_maj7 = [5, 9, 0, 4];
+        let g9 = [7, 11, 2, 5, 9];
+        let start = voicing_pcs(&c_maj, 52, 76, &[], false, true);
+        let next = voicing_pcs(&f_maj7, 52, 76, &start, false, true);
+        let third = voicing_pcs(&g9, 52, 76, &next, false, true);
+        let top_jump_1 = (next.last().unwrap() - start.last().unwrap()).abs();
+        let top_jump_2 = (third.last().unwrap() - next.last().unwrap()).abs();
+        assert!(top_jump_1 <= 4, "smooth triad->maj7 top voice jump: {start:?} -> {next:?}");
+        assert!(top_jump_2 <= 5, "smooth maj7->9th top voice jump: {next:?} -> {third:?}");
+    }
+
+    #[test]
+    fn varied_strums_damp_before_the_next_attack() {
+        let mut s = Synth::new(CORPORATE);
+        let mut song = Song::with(CORPORATE, 7, &mut s, Opts { varied: true, ..Opts::default() });
+        song.human = 0.0;
+        let st = Style { comp: CP_STRUM, bs: 16, beat: 4, ..*song.style() };
+        song.sy.bar_steps = 16;
+        song.sy.beat_steps = 4;
+        let mut ev = Vec::new();
+        let mut b = Bar { t0: 0.0, step: 4800.0, swing: 0.0, lilt: 0.0, lift: 0, ev: &mut ev };
+        let sec = Sec { kind: MAIN, bars: 8, mask: L_KEYS, energy: 0.8 };
+        song.sy_comp(&mut b, &st, sec, true, PA_CHORUS);
+        // Group events by strum step (notes within 100 ms roll belong to one strum).
+        let mut attacks: Vec<(u64, u64)> = Vec::new();
+        for &(t, e) in &ev {
+            let Ev::Note { len, .. } = e else { continue };
+            let end = t + (len * SR).round() as u64;
+            if let Some(last) = attacks.last_mut()
+                && t.saturating_sub(last.0) < 4000
+            {
+                last.1 = last.1.max(end);
+            } else {
+                attacks.push((t, end));
+            }
+        }
+        assert!(attacks.len() >= 4, "expected multiple strums");
+        for w in attacks.windows(2) {
+            assert!(w[0].1 <= w[1].0 + 480, "strum should damp before next strum: {:?} vs {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn varied_solos_target_chord_tones_and_breathe() {
+        let mut s = Synth::new(ROCK);
+        let mut song = Song::with(ROCK, 19, &mut s, Opts { varied: true, ..Opts::default() });
+        let st = *song.style();
+        let sec = Sec { kind: MAIN, bars: 8, mask: L_LEAD, energy: 0.85 };
+        let (mut strong_total, mut strong_ct, mut busy_steps) = (0usize, 0usize, 0usize);
+        for bar in 0..8 {
+            song.sec_bar = bar;
+            let mut ev = Vec::new();
+            let mut b = Bar { t0: 0.0, step: 4800.0, swing: 0.0, lilt: 0.0, lift: 0, ev: &mut ev };
+            song.sy_solo(&mut b, &st, sec);
+            for &(t, e) in &ev {
+                let Ev::Note { note, len, .. } = e else { continue };
+                let step = (t as f64 / 4800.0).round() as u32;
+                let dur = (len * SR / 4800.0).round() as usize;
+                busy_steps += dur.max(1);
+                if step.is_multiple_of(song.beat_steps()) {
+                    let c = song.chord(bar * 2 + (step >= song.bar_steps() / 2) as u32);
+                    strong_total += 1;
+                    if song.pcs(c).contains(&((note as i32).rem_euclid(12))) {
+                        strong_ct += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            strong_total >= 8 && strong_ct == strong_total,
+            "strong solo notes on chord tones: {strong_ct}/{strong_total}"
+        );
+        assert!(busy_steps < (8 * song.bar_steps()) as usize, "solo leaves breathing room");
+    }
+
+    #[test]
+    fn enhanced_reverb_cuts_sub_bass_mud() {
+        let measure = |hz: f32| {
+            let mut rev = Reverb::new(1.0);
+            rev.set_enhanced(true);
+            let mut energy = 0.0f64;
+            for n in 0..24000 {
+                let x = if n < 4800 { (std::f32::consts::TAU * hz * n as f32 / SR).sin() } else { 0.0 };
+                let (l, r) = rev.tick(x);
+                assert!(l.is_finite() && r.is_finite());
+                energy += (l * l + r * r) as f64;
+            }
+            energy
+        };
+        let sub = measure(55.0);
+        let mid = measure(1000.0);
+        assert!(mid > sub * 4.0, "reverb HPF attenuates 55 Hz mud relative to 1 kHz: sub={sub:.3} mid={mid:.3}");
     }
 }

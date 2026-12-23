@@ -779,17 +779,22 @@ impl Song {
         self.lead_center = centre;
         self.prange = (lo, hi);
         let (bs, beat, (dv, dc)) = (st.bs, st.beat, st.density);
-        // (a hook written with more variety: not one bar eight times)
-        let tune = |r: &mut Rng, d: f32, lo: i32, hi: i32| match st.tune {
-            TU_HOOK if varied => sy_hook(r, bs, beat, d, lo, hi),
-            kind => sy_melody(r, bs, beat, d, lo, hi, kind),
+        // (a hook written with more variety: not one bar eight times; melodies
+        // written with idiomatic rhythmic cells, contour arches and stepwise cadences)
+        let tune = |r: &mut Rng, d: f32, lo: i32, hi: i32| {
+            if varied {
+                phrasing::arch_melody(r, bs, beat, d, lo, hi, st.tune)
+            } else {
+                sy_melody(r, bs, beat, d, lo, hi, st.tune)
+            }
         };
-        self.sy.tunes = vec![
-            tune(r, dv, lo, hi),
-            tune(r, dc, lo + 2, hi + 2),
-            tune(r, 0.5 * (dv + dc), lo, hi),
-            sy_melody(r, bs, beat, (dv * 0.6).min(0.3), lo - 2, hi - 4, TU_LONG),
-        ];
+        let ctr_tune = if varied {
+            phrasing::arch_melody(r, bs, beat, (dv * 0.6).min(0.3), lo - 2, hi - 4, TU_LONG)
+        } else {
+            sy_melody(r, bs, beat, (dv * 0.6).min(0.3), lo - 2, hi - 4, TU_LONG)
+        };
+        self.sy.tunes =
+            vec![tune(r, dv, lo, hi), tune(r, dc, lo + 2, hi + 2), tune(r, 0.5 * (dv + dc), lo, hi), ctr_tune];
         self.sy.riff = sy_riff(r, bs, beat);
         self.sy.arp = make_arp(r);
         self.sy.tune_bar = 0;
@@ -931,6 +936,10 @@ impl Song {
             CH_PERC => L_PERC,
             _ => L_OHAT,
         };
+        let pocket = self.opts.varied && (extra(st).acoustic || h >= 0.005);
+        let dyn_s = self.phrase_dyn();
+        let varied = self.opts.varied;
+        let bar_i = self.sec_bar;
         let r = &mut self.rng;
         for &(ch, kind, pat) in &lanes {
             if m & layer(ch) == 0 || pat.is_empty() {
@@ -951,8 +960,34 @@ impl Song {
                 if v == 0.0 {
                     continue;
                 }
-                let late = r.range(0.0, if ch == CH_KICK { h * 0.3 } else { h });
-                b.hit(w as f32, late, ch, kind, v * (0.8 + 0.25 * e).min(1.0) * r.range(0.88, 1.0));
+                let late = if pocket {
+                    match ch {
+                        CH_KICK => r.range(0.0, h * 0.22),
+                        // Main backbeat snares sit slightly laid-back in the pocket.
+                        CH_SNARE if kind == 0 && v >= 0.7 => 0.003 + r.range(0.0, h * 0.65),
+                        _ => r.range(0.0, h * 0.85),
+                    }
+                } else {
+                    r.range(0.0, if ch == CH_KICK { h * 0.3 } else { h })
+                };
+                // Subtle metrical breathing on hi-hats, rides and shakers.
+                let breath = if varied && matches!(ch, CH_HAT | CH_CYM | CH_PERC) {
+                    let met = if w == 0 {
+                        1.06
+                    } else if w.is_multiple_of(beat) {
+                        1.02
+                    } else if w.is_multiple_of(2) {
+                        0.88
+                    } else {
+                        0.76
+                    };
+                    let bar_wave = if bar_i % 2 == 0 { 1.0 } else { 0.96 };
+                    met * bar_wave
+                } else {
+                    1.0
+                };
+                let scale = if varied { dyn_s } else { 1.0 };
+                b.hit(w as f32, late, ch, kind, v * (0.8 + 0.25 * e).min(1.0) * r.range(0.88, 1.0) * breath * scale);
             }
         }
         // the bar's turn: a kick more (where none is), a ghost on the snare
@@ -1052,6 +1087,10 @@ impl Song {
                     .collect()
             })
             .unwrap_or_default();
+        let varied = self.opts.varied;
+        let dyn_s = self.phrase_dyn();
+        let mode = self.mode;
+        let root_pc = self.root;
         let e = sec.energy;
         let r = &mut self.rng;
         let at = |w: u32| (w >= half) as usize;
@@ -1063,13 +1102,30 @@ impl Song {
             BS_ROOT8 => {
                 for w in (0..bs).step_by(2) {
                     let mut p = rt[at(w)];
+                    let on_kick = kick.contains(&w);
                     if vb && w % beat != 0 && r.chance(0.12) {
                         p += 12;
+                    } else if varied && i % 4 == 3 && w >= half && w + 2 < bs && r.chance(0.45) {
+                        // Phrase turnaround: touch the fifth or third leading into the walk.
+                        p = if w == half { fifth(p) } else { third(c[at(w)], p) };
                     }
-                    if w + 2 >= bs && next != rt[1] && r.chance(0.5) {
-                        p = next + r.pick(&[-1, 1, -2]);
+                    if w + 2 >= bs && next != rt[1] && r.chance(if varied { 0.65 } else { 0.5 }) {
+                        p = next + if varied { if p > next { 1 } else { -1 } } else { r.pick(&[-1, 1, -2]) };
                     }
-                    let v = if w % beat == 0 { 0.85 } else { 0.68 };
+                    let v = if varied {
+                        let base_v = if on_kick {
+                            0.92
+                        } else if w % beat == 0 {
+                            0.80
+                        } else {
+                            0.62
+                        };
+                        base_v * dyn_s
+                    } else if w % beat == 0 {
+                        0.85
+                    } else {
+                        0.68
+                    };
                     note(b, r, w as f32, p, v, 1.7, false);
                 }
             }
@@ -1079,12 +1135,48 @@ impl Song {
                     let w = k * beat;
                     let mut p = rt[at(w)];
                     if k > 0 && st.bass == BS_WALK {
-                        // toward the next chord: its tones, a step at a time
-                        let t = &tones[at(w)];
-                        let aim = prev + (next - prev).signum() * 3;
-                        p = t[nearest(t, aim)];
-                        if p == prev {
-                            p = t[(nearest(t, aim) + 1).min(t.len() - 1)];
+                        if varied {
+                            // True walking bass: chord tones on strong beats (beat 3),
+                            // smooth scalewise passing tones on beats 2 & 4 leading into `next`.
+                            let aim = if k + 1 == beats {
+                                next
+                            } else {
+                                let frac = k as f32 / beats as f32;
+                                (rt[0] as f32 + (next - rt[0]) as f32 * frac).round() as i32
+                            };
+                            let pool = if k == 2 && c[at(w)] != c[0] {
+                                tones[at(w)].clone()
+                            } else {
+                                let cs: Vec<i32> = chord_scale(mode, c[at(w)])
+                                    .iter()
+                                    .map(|&pc| (root_pc + pc).rem_euclid(12))
+                                    .collect();
+                                in_range(&cs, lo, lo + 19)
+                            };
+                            if !pool.is_empty() {
+                                let dir = if aim != prev {
+                                    (aim - prev).signum()
+                                } else if prev > lo + 8 {
+                                    -1
+                                } else {
+                                    1
+                                };
+                                let target = prev + dir * 2;
+                                p = pool
+                                    .iter()
+                                    .copied()
+                                    .filter(|&q| q != prev)
+                                    .min_by_key(|&q| (q - target).abs())
+                                    .unwrap_or(pool[nearest(&pool, target)]);
+                            }
+                        } else {
+                            // toward the next chord: its tones, a step at a time
+                            let t = &tones[at(w)];
+                            let aim = prev + (next - prev).signum() * 3;
+                            p = t[nearest(t, aim)];
+                            if p == prev {
+                                p = t[(nearest(t, aim) + 1).min(t.len() - 1)];
+                            }
                         }
                     } else if k == 2 && r.chance(0.35) {
                         p = fifth(rt[at(w)]);
@@ -1092,7 +1184,8 @@ impl Song {
                     if k + 1 == beats && next != rt[1] && (st.bass == BS_WALK || r.chance(0.4)) {
                         p = next + if prev > next { 1 } else { -1 };
                     }
-                    note(b, r, w as f32, p, if k == 0 { 0.85 } else { 0.72 }, beat as f32 * 0.92, false);
+                    let v = (if k == 0 { 0.85 } else { 0.72 }) * if varied { dyn_s } else { 1.0 };
+                    note(b, r, w as f32, p, v, beat as f32 * 0.92, false);
                     prev = p;
                 }
             }
@@ -1233,6 +1326,7 @@ impl Song {
                 }
             }
             BS_CONTINUO => {
+                let scale_bass = in_range(&sc, lo, lo + 24);
                 for w in (0..bs).step_by(2) {
                     let n = rt[at(w)];
                     let t = &tones[at(w)];
@@ -1244,7 +1338,19 @@ impl Song {
                         let from = t[(w / beat) as usize % t.len()];
                         let between: Vec<i32> =
                             (from.min(to) + 1..from.max(to)).filter(|x| sc.contains(&x.rem_euclid(12))).collect();
-                        between.get(between.len() / 2).copied().unwrap_or(from)
+                        if let Some(&mid) = between.get(between.len() / 2) {
+                            mid
+                        } else if varied && !scale_bass.is_empty() {
+                            // Avoid stalling on a repeated pitch: step to a neighboring scale degree.
+                            let idx = nearest(&scale_bass, from);
+                            if idx + 1 < scale_bass.len() && (w / 2) % 2 == 1 {
+                                scale_bass[idx + 1]
+                            } else {
+                                scale_bass[idx.saturating_sub(1)]
+                            }
+                        } else {
+                            from
+                        }
                     };
                     note(b, r, w as f32, p, if w % beat == 0 { 0.8 } else { 0.65 }, 1.8, false);
                 }
@@ -1285,7 +1391,7 @@ impl Song {
     }
 
     /// The keys' (the chords') bar.
-    fn sy_comp(&mut self, b: &mut Bar, st: &Style, sec: Sec, vb: bool, part: u8) {
+    pub(super) fn sy_comp(&mut self, b: &mut Bar, st: &Style, sec: Sec, vb: bool, part: u8) {
         let (bs, beat) = (self.bar_steps(), self.beat_steps());
         let (half, i, h) = (bs / 2, self.sec_bar, self.human);
         let beats = (bs / beat).max(1);
@@ -1300,12 +1406,16 @@ impl Song {
         let v = [first, second];
         self.keys_v = v[1].clone();
         let power = [self.bass_note(c[0], 40), self.bass_note(c[1], 40)];
-        let vel = 0.5 + 0.25 * e;
+        let varied = self.opts.varied;
+        let vel = (0.5 + 0.25 * e) * self.phrase_dyn();
         let r = &mut self.rng;
         let chord = |b: &mut Bar, r: &mut Rng, w: f32, notes: &[i32], v: f32, len: f32, gap: f32| {
             let late = r.range(0.0, h);
+            let nn = notes.len();
             for (k, &n) in notes.iter().enumerate() {
-                b.note(w, late + gap * k as f32, CH_KEYS, n, v * r.range(0.9, 1.05), len, false);
+                // In MORE mode, balance outer chord voices slightly above inner ones for pianistic clarity.
+                let bal = if varied && nn >= 3 { if k == 0 || k + 1 == nn { 1.0 } else { 0.88 } } else { 1.0 };
+                b.note(w, late + gap * k as f32, CH_KEYS, n, v * bal * r.range(0.9, 1.05), len, false);
             }
         };
         match st.comp {
@@ -1343,21 +1453,56 @@ impl Song {
             }
             CP_STRUM => {
                 let up = if beat == 6 { [0, 2, 4] } else { [0, 2, 3] };
-                for k in 0..beats {
-                    for (j, &o) in up.iter().enumerate() {
-                        let w = k * beat + o;
-                        if w >= bs || (j == 2 && !vb && r.chance(0.5)) || (j == 1 && k == 0 && r.chance(0.5)) {
-                            continue;
+                if varied {
+                    // Collect all strums in the bar first so each strum damps cleanly before the next attack.
+                    let mut hits: Vec<(u32, bool, u32)> = Vec::new();
+                    for k in 0..beats {
+                        for (j, &o) in up.iter().enumerate() {
+                            let w = k * beat + o;
+                            if w >= bs || (j == 2 && !vb && r.chance(0.5)) || (j == 1 && k == 0 && r.chance(0.5)) {
+                                continue;
+                            }
+                            hits.push((w, j == 0, k));
                         }
-                        let down = j == 0;
+                    }
+                    let step_s = b.secs(1.0).max(1e-4);
+                    for (idx, &(w, down, k)) in hits.iter().enumerate() {
+                        let next_w = hits.get(idx + 1).map_or(bs, |x| x.0);
+                        let span = ((next_w - w).max(1) as f32 * 0.92).min(beat as f32 * 0.95);
                         let mut notes = v[at(w)].clone();
                         if !down {
                             notes.reverse();
                             notes.truncate(3);
                         }
-                        let a = if down { if k % 2 == 0 { 0.95 } else { 0.85 } } else { 0.6 };
+                        let a = if down { if k % 2 == 0 { 0.96 } else { 0.84 } } else { 0.58 };
                         let gap = r.range(0.007, 0.014);
-                        chord(b, r, w as f32, &notes, vel * a, beat as f32 * 0.9, gap);
+                        let late = r.range(0.0, h);
+                        let nn = notes.len();
+                        for (j, &n) in notes.iter().enumerate() {
+                            let bal = if nn >= 3 && j > 0 && j + 1 < nn { 0.88 } else { 1.0 };
+                            let off_s = gap * j as f32;
+                            // Each string damps cleanly before the next strum arrives.
+                            let len = (span - off_s / step_s).max(0.25);
+                            b.note(w as f32, late + off_s, CH_KEYS, n, vel * a * bal * r.range(0.9, 1.05), len, false);
+                        }
+                    }
+                } else {
+                    for k in 0..beats {
+                        for (j, &o) in up.iter().enumerate() {
+                            let w = k * beat + o;
+                            if w >= bs || (j == 2 && !vb && r.chance(0.5)) || (j == 1 && k == 0 && r.chance(0.5)) {
+                                continue;
+                            }
+                            let down = j == 0;
+                            let mut notes = v[at(w)].clone();
+                            if !down {
+                                notes.reverse();
+                                notes.truncate(3);
+                            }
+                            let a = if down { if k % 2 == 0 { 0.95 } else { 0.85 } } else { 0.6 };
+                            let gap = r.range(0.007, 0.014);
+                            chord(b, r, w as f32, &notes, vel * a, beat as f32 * 0.9, gap);
+                        }
                     }
                 }
             }
@@ -1370,13 +1515,21 @@ impl Song {
                     if open && !change && w % beat != 0 && r.chance(0.6) {
                         continue;
                     }
-                    let len = if open && change { (if c[1] != c[0] { half } else { bs }) as f32 * 0.95 } else { 1.2 };
-                    let v = if change {
-                        0.85
-                    } else if open {
-                        0.6
+                    let (len, v) = if varied && !open {
+                        // Verse palm-muted groove: accented beat/change chugs, tight muted eighths between.
+                        let accent = change || w == half || (vb && w % 6 == 0);
+                        if accent { (1.45, 0.82) } else { (0.85, 0.44) }
                     } else {
-                        0.5
+                        let len =
+                            if open && change { (if c[1] != c[0] { half } else { bs }) as f32 * 0.95 } else { 1.2 };
+                        let v = if change {
+                            0.85
+                        } else if open {
+                            0.6
+                        } else {
+                            0.5
+                        };
+                        (len, v)
                     };
                     chord(b, r, w as f32, &notes, v, len, 0.003);
                 }
@@ -1453,12 +1606,13 @@ impl Song {
             }
             _ => {
                 // each chord held (and CP_HOLD itself)
+                let roll = if varied { 0.006 } else { 0.0 };
                 for hh in 0..2u32 {
                     if !(hh == 0 || c[1] != c[0]) {
                         continue;
                     }
                     let len = if c[1] != c[0] { half } else { bs };
-                    chord(b, r, (hh * half) as f32, &v[hh as usize], vel, len as f32 + 0.5, 0.0);
+                    chord(b, r, (hh * half) as f32, &v[hh as usize], vel, len as f32 + 0.5, roll);
                 }
             }
         }
@@ -1591,7 +1745,7 @@ impl Song {
         }
         self.sy.tune_bar += 1;
         let tonic = self.tonic_near(self.lead_center);
-        let vel = 0.7 + 0.25 * sec.energy;
+        let vel = (0.7 + 0.25 * sec.energy) * self.phrase_dyn();
         let legato = if st.tune == TU_LONG { 1.0 } else { 0.9 };
         let double = if m & L_CTR != 0 { st.second } else { SV_NONE };
         let lift = self.sy.vary.lift;
@@ -1650,8 +1804,115 @@ impl Song {
 
     /// A solo's bar: runs up and down the pentatonic (the minor's, but a
     /// major song's sweet one), every second bar ending on a long note.
-    fn sy_solo(&mut self, b: &mut Bar, st: &Style, sec: Sec) {
+    /// In MORE mode, plays chord-aware two-bar phrases with breathing rests,
+    /// chord-tone targets on strong beats, and a register/density arch across
+    /// the section.
+    pub(super) fn sy_solo(&mut self, b: &mut Bar, st: &Style, sec: Sec) {
         let (bs, beat, i) = (self.bar_steps(), self.beat_steps(), self.sec_bar);
+        let half = bs / 2;
+        if self.opts.varied {
+            let major = MODES[self.mode][2] == 4 && st.tune != TU_RIFF;
+            let pent: [i32; 5] = if major { [0, 2, 4, 7, 9] } else { [0, 3, 5, 7, 10] };
+            let prog_pos = i as f32 / sec.bars.max(1) as f32;
+            // Climb in register and intensity through the middle/climax, then resolve.
+            let climax = prog_pos >= 0.45 && i + 2 < sec.bars;
+            let lift = if climax { 4 } else { 0 };
+            let center = self.tonic_near(self.lead_center) + lift;
+            let (lo, hi) = (center - 9, center + 12);
+            let mut cur = if self.sy.guide == 0 { center } else { self.sy.guide.clamp(lo, hi) };
+            let (e, h) = (sec.energy, self.human);
+            let odd_bar = i % 2 == 1;
+            let last_bar = i + 1 == sec.bars;
+            // Leave breathing room at the start of some even bars and end of odd bars.
+            let mut w = if !odd_bar && i > 0 && self.rng.chance(0.55) { beat / 2 } else { 0 };
+            let end_at = if odd_bar { bs.saturating_sub(beat) } else { bs };
+            let mut dir: i32 = if cur > center + 4 {
+                -1
+            } else if cur < center - 3 {
+                1
+            } else if self.rng.bit_chance() {
+                1
+            } else {
+                -1
+            };
+            while w < end_at {
+                let c = self.chord(i * 2 + (w >= half) as u32);
+                let ct = in_range(&self.pcs(c), lo, hi);
+                let mut sc = in_range(
+                    &chord_scale(self.mode, c).iter().map(|&p| (self.root + p).rem_euclid(12)).collect::<Vec<_>>(),
+                    lo,
+                    hi,
+                );
+                if st.tune == TU_RIFF || !major {
+                    let pt: Vec<i32> =
+                        in_range(&pent.iter().map(|&p| (self.root + p).rem_euclid(12)).collect::<Vec<_>>(), lo, hi);
+                    if !pt.is_empty() {
+                        sc = pt;
+                    }
+                }
+                if sc.is_empty() || ct.is_empty() {
+                    break;
+                }
+                let strong = w == 0 || w == half || w.is_multiple_of(beat);
+                let flurry = beat == 4 && climax && !strong && self.rng.chance(0.32 + 0.15 * e);
+                let gap = if flurry {
+                    1
+                } else if strong && !climax && self.rng.chance(0.35) {
+                    beat
+                } else if self.rng.chance(0.25) {
+                    (beat / 2).max(2) + 1
+                } else {
+                    2
+                };
+                let gap = gap.min(end_at - w).max(1);
+                // Short internal breath occasionally so lines sound phrased, not continuous.
+                if !strong && !flurry && self.rng.chance(0.18) {
+                    w += gap;
+                    continue;
+                }
+                let p = if strong {
+                    let target = (cur + dir * self.rng.pick(&[0, 2, 3, 4])).clamp(lo, hi);
+                    ct[nearest(&ct, target)]
+                } else {
+                    let k = nearest(&sc, cur) as isize;
+                    let step = if self.rng.chance(0.18) { 2 } else { 1 };
+                    let nk = (k + dir as isize * step).clamp(0, sc.len() as isize - 1) as usize;
+                    sc[nk]
+                };
+                let slide = gap >= 2 && (p - cur).abs() <= 3 && p != cur && self.rng.chance(0.28);
+                let dyn_arc = if climax { 1.0 } else { 0.88 };
+                let v = (if strong {
+                    0.92
+                } else if flurry {
+                    0.72
+                } else {
+                    0.80
+                }) * dyn_arc;
+                b.note(w as f32, self.rng.range(0.0, h), CH_LEAD, p, v, gap as f32 * 0.94, slide);
+                cur = p;
+                if cur >= hi - 2 {
+                    dir = -1;
+                } else if cur <= lo + 2 {
+                    dir = 1;
+                } else if self.rng.chance(0.25) {
+                    dir = -dir;
+                }
+                w += gap;
+            }
+            if odd_bar {
+                // Expressive sustained landing on a chord tone (or tonic on the solo's close).
+                let c = self.chord(i * 2 + 1);
+                let ct = in_range(&self.pcs(c), lo, hi);
+                let goal = if last_bar { self.tonic_near(self.lead_center) } else { cur };
+                let land = if ct.is_empty() { goal } else { ct[nearest(&ct, goal)] };
+                let len = (bs - end_at) as f32 * if last_bar { 1.1 } else { 0.85 };
+                let slide = (land - cur).abs() <= 3 && land != cur && self.rng.chance(0.5);
+                b.note(end_at as f32, self.rng.range(0.0, h), CH_LEAD, land, 0.92, len.max(2.0), slide);
+                cur = land;
+            }
+            self.sy.guide = cur;
+            return;
+        }
         let major = MODES[self.mode][2] == 4 && st.tune != TU_RIFF;
         let pent: [i32; 5] = if major { [0, 2, 4, 7, 9] } else { [0, 3, 5, 7, 10] };
         let base = self.tonic_near(self.lead_center) - 12;
@@ -1706,10 +1967,20 @@ impl Song {
                 };
                 let pb = (self.sy.tune_bar + 7) % 8;
                 let mut busy = vec![false; bs as usize];
-                for n in self.tune_now(k).iter().filter(|n| n.step as u32 / bs == pb) {
-                    let w = n.step as u32 % bs;
-                    for x in busy[w as usize..(w + n.len as u32).min(bs) as usize].iter_mut() {
-                        *x = true;
+                let tune_notes = self.tune_now(k);
+                if self.opts.varied {
+                    for played in self.melody_bar(&tune_notes, pb, self.ptrans) {
+                        let w = played.note.step as u32 % bs;
+                        for x in busy[w as usize..(w + played.note.len as u32).min(bs) as usize].iter_mut() {
+                            *x = true;
+                        }
+                    }
+                } else {
+                    for n in tune_notes.iter().filter(|n| n.step as u32 / bs == pb) {
+                        let w = n.step as u32 % bs;
+                        for x in busy[w as usize..(w + n.len as u32).min(bs) as usize].iter_mut() {
+                            *x = true;
+                        }
                     }
                 }
                 let base = self.tonic_near(self.lead_center - 5);
@@ -1720,21 +1991,53 @@ impl Song {
                     if run >= beat && w % 2 == 0 {
                         let c = self.chord(i * 2 + (w >= half) as u32);
                         let t: Vec<i32> = self.arp_tones(c, base - 7).into_iter().filter(|&p| p <= base + 7).collect();
+                        if t.is_empty() {
+                            w += run.max(1);
+                            continue;
+                        }
                         let mut j = nearest(&t, if self.sy.guide == 0 { base } else { self.sy.guide });
                         let up = self.rng.bit_chance();
-                        for n in 0..(run / 2).min(3) {
-                            let at = w + 2 * n;
-                            b.note(
-                                at as f32,
-                                self.rng.range(0.0, h),
-                                CH_BELL,
-                                t[j],
-                                vel * if n == 0 { 1.0 } else { 0.85 },
-                                1.8,
-                                false,
-                            );
-                            self.sy.guide = t[j];
-                            j = if up { (j + 1).min(t.len() - 1) } else { j.saturating_sub(1) };
+                        if self.opts.varied {
+                            // Varied rhythmic answering cell (2-3 notes) with phrase taper.
+                            let offsets: &[u32] = if run >= 6 && self.rng.chance(0.45) {
+                                &[0, 3, 4]
+                            } else if run >= 4 && self.rng.chance(0.4) {
+                                &[0, 2]
+                            } else {
+                                &[0, 2, 4]
+                            };
+                            let active: Vec<u32> = offsets.iter().copied().filter(|&o| o < run).collect();
+                            for (idx, &o) in active.iter().enumerate() {
+                                let at = w + o;
+                                let next_o = active.get(idx + 1).copied().unwrap_or(run);
+                                let len = (next_o - o).max(1) as f32 * 0.88;
+                                let v = vel
+                                    * if idx == 0 {
+                                        0.95
+                                    } else if idx + 1 == active.len() {
+                                        0.82
+                                    } else {
+                                        0.78
+                                    };
+                                b.note(at as f32, self.rng.range(0.0, h), CH_BELL, t[j], v, len, false);
+                                self.sy.guide = t[j];
+                                j = if up { (j + 1).min(t.len() - 1) } else { j.saturating_sub(1) };
+                            }
+                        } else {
+                            for n in 0..(run / 2).min(3) {
+                                let at = w + 2 * n;
+                                b.note(
+                                    at as f32,
+                                    self.rng.range(0.0, h),
+                                    CH_BELL,
+                                    t[j],
+                                    vel * if n == 0 { 1.0 } else { 0.85 },
+                                    1.8,
+                                    false,
+                                );
+                                self.sy.guide = t[j];
+                                j = if up { (j + 1).min(t.len() - 1) } else { j.saturating_sub(1) };
+                            }
                         }
                         figures += 1;
                         w += run;
@@ -1768,15 +2071,32 @@ impl Song {
             SV_COUNTER => {
                 let pb = i % 8;
                 let tonic = self.tonic_near(self.lead_center - 12);
-                for j in 0..self.sy.tunes[3].len() {
-                    let n = self.sy.tunes[3][j];
-                    if n.step as u32 / bs != pb {
-                        continue;
+                if self.opts.varied {
+                    let ctr = self.sy.tunes[3].clone();
+                    for played in self.melody_bar(&ctr, pb, 0) {
+                        let n = played.note;
+                        let w = n.step as u32 % bs;
+                        b.note(
+                            w as f32,
+                            self.rng.range(0.0, h),
+                            CH_BELL,
+                            tonic + played.pitch,
+                            n.vel * vel,
+                            n.len as f32,
+                            false,
+                        );
                     }
-                    let w = n.step as u32 % bs;
-                    let c = self.chord(i * 2 + (w >= half) as u32);
-                    let p = tonic + self.mel_pitch(n.deg, c, true);
-                    b.note(w as f32, self.rng.range(0.0, h), CH_BELL, p, n.vel * vel, n.len as f32, false);
+                } else {
+                    for j in 0..self.sy.tunes[3].len() {
+                        let n = self.sy.tunes[3][j];
+                        if n.step as u32 / bs != pb {
+                            continue;
+                        }
+                        let w = n.step as u32 % bs;
+                        let c = self.chord(i * 2 + (w >= half) as u32);
+                        let p = tonic + self.mel_pitch(n.deg, c, true);
+                        b.note(w as f32, self.rng.range(0.0, h), CH_BELL, p, n.vel * vel, n.len as f32, false);
+                    }
                 }
             }
             _ => {
@@ -1797,7 +2117,20 @@ impl Song {
                     if cands.is_empty() {
                         continue;
                     }
-                    let p = cands[nearest(&cands, if self.sy.guide == 0 { base } else { self.sy.guide })];
+                    let prev = if self.sy.guide == 0 { base } else { self.sy.guide };
+                    let p = if self.opts.varied && k > 0 && self.chord(k - 1) != c {
+                        // Prefer smooth stepwise voice-leading (7th -> 3rd) over repeating one pitch.
+                        cands
+                            .iter()
+                            .copied()
+                            .min_by_key(|&q| {
+                                let d = (q - prev).abs();
+                                if d == 0 { 3 } else { d }
+                            })
+                            .unwrap_or(cands[0])
+                    } else {
+                        cands[nearest(&cands, prev)]
+                    };
                     let len = if hh == 0 && self.chord(k + 1) == c { bs } else { half };
                     b.note((hh * half) as f32, 0.0, CH_BELL, p, vel * 0.8, len as f32, false);
                     self.sy.guide = p;

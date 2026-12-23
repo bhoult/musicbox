@@ -461,6 +461,7 @@ struct Adsr {
     dec: f32,
     sus: f32,
     rel: f32,
+    curve: bool,
 }
 
 impl Adsr {
@@ -482,7 +483,11 @@ impl Adsr {
     fn next(&mut self) -> f32 {
         match self.stage {
             ATTACK => {
-                self.level += self.att;
+                if self.curve {
+                    self.level += (1.05 - self.level) * (self.att * 3.0).min(0.6);
+                } else {
+                    self.level += self.att;
+                }
                 if self.level >= 1.0 {
                     self.level = 1.0;
                     self.stage = DECAY;
@@ -681,6 +686,15 @@ struct Voice {
     /// network playing in their place
     sm: Sampler,
     nv: NetVoice,
+    /// enhanced DSP mode (MORE variety): velocity-to-timbre softening,
+    /// curved attack, per-note analog micro-warmth, and KS body shaping
+    enhanced: bool,
+    tone_z: [f32; 2],
+    vel_tone: f32,
+    detune_c: f32,
+    vib_mul: f32,
+    ks_hp: f32,
+    ks_body: f32,
 }
 
 /// The per-sample step of a voice's gain glide.
@@ -702,7 +716,7 @@ const VOICE: Voice = Voice {
     fme2: 0.0,
     fmc: 1.0,
     fmc2: 1.0,
-    amp: Adsr { stage: IDLE, level: 0.0, att: 0.0, dec: 0.0, sus: 0.0, rel: 0.0 },
+    amp: Adsr { stage: IDLE, level: 0.0, att: 0.0, dec: 0.0, sus: 0.0, rel: 0.0, curve: false },
     fenv: 0.0,
     f: [Svf { ic1: 0.0, ic2: 0.0, a1: 0.0, a2: 0.0, a3: 0.0, k: 2.0 }; 2],
     lfo: 0.0,
@@ -720,6 +734,13 @@ const VOICE: Voice = Voice {
     ff: [Svf { ic1: 0.0, ic2: 0.0, a1: 0.0, a2: 0.0, a3: 0.0, k: 2.0 }; 6],
     sm: SAMPLER,
     nv: NET_VOICE,
+    enhanced: false,
+    tone_z: [0.0; 2],
+    vel_tone: 1.0,
+    detune_c: 0.0,
+    vib_mul: 1.0,
+    ks_hp: 0.0,
+    ks_body: 0.0,
 };
 
 impl Voice {
@@ -783,6 +804,9 @@ impl Voice {
             }
             self.last = [0.0; 2];
             self.off = [0.0; 2];
+            self.tone_z = [0.0; 2];
+            self.ks_hp = 0.0;
+            self.ks_body = 0.0;
         } else {
             let kind = |q: &Patch| {
                 if q.samp != 0 {
@@ -817,7 +841,11 @@ impl Voice {
             self.klen = (SR / f - (1.0 - self.kc) / self.kc).clamp(2.0, (KS_LEN - 2) as f32);
             self.kfb = (-6.9 / (f * p.ks.max(0.01))).exp();
             let n = self.klen.ceil() as usize;
-            let ce = 0.15 + 0.8 * p.ks_tone;
+            let ce = if self.enhanced {
+                ((0.15 + 0.8 * p.ks_tone) * (0.55 + 0.55 * vel)).clamp(0.12, 0.96)
+            } else {
+                0.15 + 0.8 * p.ks_tone
+            };
             let amp = 1.4 / ce.sqrt();
             let mut lp = 0.0;
             for k in 0..n {
@@ -835,13 +863,38 @@ impl Voice {
         self.accent = accent;
         self.hold = len;
         self.age = 0;
+        self.amp.curve = self.enhanced;
+        if self.enhanced {
+            // deterministic per-note micro-detune (smaller in the bass) and
+            // subtle vibrato-rate variation for organic ensemble warmth
+            let mut h = seed.wrapping_mul(0x9E37_79B9) ^ (note.to_bits().rotate_left(7));
+            h ^= h >> 16;
+            let u1 = ((h & 0xFFFF) as f32 / 32768.0) - 1.0;
+            let u2 = (((h >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0;
+            let span = if note < 50.0 { 0.008 } else { 0.025 };
+            self.detune_c = if sampled { 0.0 } else { u1 * span };
+            self.vib_mul = 1.0 + 0.06 * u2;
+            // soft notes play warmer (1-pole low-pass opening cleanly by vel 0.85)
+            if vel < 0.85 {
+                let t = ((vel - 0.15) / 0.70).clamp(0.0, 1.0);
+                let fc = 2200.0 * (t * 2.85).exp2();
+                self.vel_tone = (1.0 - (-std::f32::consts::TAU * fc / SR).exp()).clamp(0.05, 1.0);
+            } else {
+                self.vel_tone = 1.0;
+            }
+        } else {
+            self.detune_c = 0.0;
+            self.vib_mul = 1.0;
+            self.vel_tone = 1.0;
+        }
+        let att_soft = if self.enhanced && vel < 0.85 { (0.85 - vel) * 0.01 } else { 0.0 };
         if sampled {
             // the attack, level 1 while held (or the patch's decay to its
             // sustain), the release (or the instrument's own)
             let own = if self.nv.on { net::rel(self.nv.net) } else { self.sm.rel };
-            self.amp.set(p.a, p.d, if p.shaped { p.s } else { 1.0 }, if p.r > 0.0 { p.r } else { own });
+            self.amp.set(p.a + att_soft, p.d, if p.shaped { p.s } else { 1.0 }, if p.r > 0.0 { p.r } else { own });
         } else {
-            self.amp.set(p.a, p.d, p.s, p.r);
+            self.amp.set(p.a + att_soft, p.d, p.s, p.r);
         }
         self.amp.on();
         self.fenv = 1.0;
@@ -886,9 +939,15 @@ impl Voice {
                 self.note = self.target;
             }
         }
-        self.lfo = wrap(self.lfo + p.vib_rate * nf / SR);
+        self.lfo = wrap(self.lfo + p.vib_rate * self.vib_mul * nf / SR);
         let lfo = sin01(self.lfo);
-        let pitch = self.note + p.vib * lfo * (self.age as f32 / (0.4 * SR)).min(1.0);
+        let vib_env = if self.enhanced {
+            let t = (self.age as f32 / (0.45 * SR)).min(1.0);
+            t * t
+        } else {
+            (self.age as f32 / (0.4 * SR)).min(1.0)
+        };
+        let pitch = self.note + self.detune_c + p.vib * lfo * vib_env;
         let f = mtof(pitch);
         let dt0 = (f / SR).min(0.45);
         let mut gain = self.vel * p.gain * (1.0 - p.trem * (0.5 + 0.5 * lfo)) * (1.0 + 0.3 * self.accent);
@@ -903,8 +962,9 @@ impl Voice {
         if p.filter {
             let oct =
                 (p.env_amt * (0.55 + 0.45 * self.vel) + self.accent) * self.fenv + (pitch - 60.0) * p.keytrack / 12.0;
+            let vel_cut = if self.enhanced && !sampled { 0.72 + 0.35 * self.vel } else { 1.0 };
             // envelopes peak at 9 kHz: brighter only zaps
-            let fc = (p.cutoff * cut * oct.exp2()).min(9000.0);
+            let fc = (p.cutoff * cut * vel_cut * oct.exp2()).min(9000.0);
             let res = (p.res + 0.08 * self.accent).min(0.97);
             if p.poles4 {
                 self.f[0].set(fc, 0.3);
@@ -951,6 +1011,12 @@ impl Voice {
                         l = soft(l * (1.0 + p.drive));
                         r = soft(r * (1.0 + p.drive));
                     }
+                    if self.vel_tone < 0.999 {
+                        self.tone_z[0] += (l - self.tone_z[0]) * self.vel_tone;
+                        self.tone_z[1] += (r - self.tone_z[1]) * self.vel_tone;
+                        l = self.tone_z[0];
+                        r = self.tone_z[1];
+                    }
                     self.g += (gain - self.g) * GLIDE_G;
                     let a = self.amp.next() * self.g;
                     self.out(o, l * a, r * a);
@@ -972,11 +1038,22 @@ impl Voice {
                 self.kb[self.ki] = self.klp * self.kfb;
                 self.ki = (self.ki + 1) & (KS_LEN - 1);
                 let mut x = y;
+                if self.enhanced {
+                    // gentle wooden body warmth and sub-DC clean-up on plucked strings
+                    self.ks_hp += (x - self.ks_hp) * 0.012;
+                    let clean = x - self.ks_hp;
+                    self.ks_body += (clean - self.ks_body) * 0.04;
+                    x = clean + 0.25 * self.ks_body;
+                }
                 if p.filter {
                     x = self.f[0].lp(x);
                 }
                 if p.drive > 0.0 {
                     x = soft(x * (1.0 + p.drive));
+                }
+                if self.vel_tone < 0.999 {
+                    self.tone_z[0] += (x - self.tone_z[0]) * self.vel_tone;
+                    x = self.tone_z[0];
                 }
                 self.g += (gain - self.g) * GLIDE_G;
                 let a = self.amp.next() * self.g;
@@ -1342,7 +1419,9 @@ struct Allpass {
 }
 
 /// Freeverb (Jezar's): eight damped combs and four allpasses a side, its
-/// lengths scaled from 44.1 to 48 kHz and by `size`.
+/// lengths scaled from 44.1 to 48 kHz and by `size`. In enhanced mode (MORE
+/// variety), adds a 180 Hz input high-pass, an 18 ms pre-delay, stereo early
+/// reflections, and subtle comb modulation to remove metallic ringing.
 #[derive(Clone)]
 struct Reverb {
     cl: Vec<Comb>,
@@ -1355,11 +1434,18 @@ struct Reverb {
     /// the listener's longer tail (0: as the genre has it; 1: the feedback
     /// at `LONG_FB`; 4: at `LONGEST_FB`)
     longer: f32,
+    enhanced: bool,
+    pre: Vec<f32>,
+    pre_i: usize,
+    hp_z: [f32; 2],
+    mod_ph: f32,
 }
 
 /// The comb feedback the listener's reverb past 100 % goes toward, and past 200 %.
 const LONG_FB: f32 = 0.93;
 const LONGEST_FB: f32 = 0.97;
+const REV_PRE: usize = 2048;
+const REV_HP: f32 = 0.0233;
 
 impl Reverb {
     fn new(size: f32) -> Reverb {
@@ -1377,13 +1463,23 @@ impl Reverb {
             fb: 0.84,
             damp: 0.4,
             longer: 0.0,
+            enhanced: false,
+            pre: Vec::new(),
+            pre_i: 0,
+            hp_z: [0.0; 2],
+            mod_ph: 0.0,
+        }
+    }
+
+    fn set_enhanced(&mut self, on: bool) {
+        self.enhanced = on;
+        if on && self.pre.is_empty() {
+            self.pre = vec![0.0; REV_PRE];
         }
     }
 
     #[inline]
     fn tick(&mut self, x: f32) -> (f32, f32) {
-        // a whisper of DC keeps the loops out of denormals
-        let x = x * 0.015 + 1e-18;
         let fb = if self.longer <= 1.0 {
             self.fb + (LONG_FB - self.fb).max(0.0) * self.longer
         } else {
@@ -1391,6 +1487,83 @@ impl Reverb {
             at + (LONGEST_FB - at).max(0.0) * (self.longer - 1.0) / 3.0
         };
         let damp = self.damp;
+        let ap = |a: &mut Allpass, x: f32| {
+            let b = a.b[a.i];
+            a.b[a.i] = x + b * 0.5;
+            a.i += 1;
+            if a.i == a.b.len() {
+                a.i = 0;
+            }
+            b - x
+        };
+        if self.enhanced && !self.pre.is_empty() {
+            // 2-pole (12 dB/oct) ~180 Hz high-pass on reverb input so low-end
+            // bass/kick energy doesn't muddy the room tail.
+            self.hp_z[0] += (x - self.hp_z[0]) * REV_HP;
+            let x1 = x - self.hp_z[0];
+            self.hp_z[1] += (x1 - self.hp_z[1]) * REV_HP;
+            let xh = x1 - self.hp_z[1];
+            let w = self.pre_i;
+            self.pre[w] = xh;
+            let tap = |d: usize| self.pre[(w + REV_PRE - d) & (REV_PRE - 1)];
+            let er_l = 0.35 * tap(331) - 0.28 * tap(617) + 0.22 * tap(911);
+            let er_r = 0.35 * tap(419) - 0.28 * tap(733) + 0.22 * tap(1031);
+            let xin = tap(864) * 0.015 + 1e-18;
+            self.pre_i = (w + 1) & (REV_PRE - 1);
+            self.mod_ph = wrap(self.mod_ph + 0.28 / SR);
+            let ph = self.mod_ph;
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+            for (k, c) in self.cl.iter_mut().enumerate() {
+                let len = c.b.len();
+                let y = if k < 4 {
+                    let sh = 1.2 * (1.0 + sin01(ph + 0.25 * k as f32));
+                    let d = sh as usize;
+                    let fr = sh - d as f32;
+                    let i0 = (c.i + len - d) % len;
+                    let i1 = (c.i + len - d - 1) % len;
+                    c.b[i0] + (c.b[i1] - c.b[i0]) * fr
+                } else {
+                    c.b[c.i]
+                };
+                c.z = y * (1.0 - damp) + c.z * damp;
+                c.b[c.i] = xin + c.z * fb;
+                c.i += 1;
+                if c.i == len {
+                    c.i = 0;
+                }
+                l += y;
+            }
+            for (k, c) in self.cr.iter_mut().enumerate() {
+                let len = c.b.len();
+                let y = if k < 4 {
+                    let sh = 1.2 * (1.0 + sin01(ph + 0.125 + 0.25 * k as f32));
+                    let d = sh as usize;
+                    let fr = sh - d as f32;
+                    let i0 = (c.i + len - d) % len;
+                    let i1 = (c.i + len - d - 1) % len;
+                    c.b[i0] + (c.b[i1] - c.b[i0]) * fr
+                } else {
+                    c.b[c.i]
+                };
+                c.z = y * (1.0 - damp) + c.z * damp;
+                c.b[c.i] = xin + c.z * fb;
+                c.i += 1;
+                if c.i == len {
+                    c.i = 0;
+                }
+                r += y;
+            }
+            for a in self.al.iter_mut() {
+                l = ap(a, l);
+            }
+            for a in self.ar.iter_mut() {
+                r = ap(a, r);
+            }
+            return (l * 2.85 + er_l * 0.14, r * 2.85 + er_r * 0.14);
+        }
+        // a whisper of DC keeps the loops out of denormals
+        let x = x * 0.015 + 1e-18;
         let comb = |c: &mut Comb| {
             let y = c.b[c.i];
             c.z = y * (1.0 - damp) + c.z * damp;
@@ -1400,15 +1573,6 @@ impl Reverb {
                 c.i = 0;
             }
             y
-        };
-        let ap = |a: &mut Allpass, x: f32| {
-            let b = a.b[a.i];
-            a.b[a.i] = x + b * 0.5;
-            a.i += 1;
-            if a.i == a.b.len() {
-                a.i = 0;
-            }
-            b - x
         };
         let mut l: f32 = self.cl.iter_mut().map(comb).sum();
         let mut r: f32 = self.cr.iter_mut().map(comb).sum();
@@ -1584,6 +1748,7 @@ struct Master {
     lis_ms: [f32; 2],
     lis_g: f32,
     lis_want: f32,
+    enhanced: bool,
 }
 
 /// The tilt's shelves' corners' one-pole coefficients (250 Hz, 2.5 kHz).
@@ -1625,6 +1790,7 @@ impl Master {
             lis_ms: [0.0; 2],
             lis_g: 1.0,
             lis_want: 1.0,
+            enhanced: false,
         }
     }
 
@@ -1720,13 +1886,24 @@ impl Master {
         self.ms += ((l * l + r * r) * 0.5 - self.ms) * (1.0 / (3.0 * SR));
         l *= self.agc;
         r *= self.agc;
+        if self.enhanced {
+            // subtle even-harmonic bus warmth; the DC blocker below strips its offset
+            let warm = |x: f32| {
+                let c = x.clamp(-1.5, 1.5);
+                x + 0.022 * c * c
+            };
+            l = warm(l);
+            r = warm(r);
+        }
         // DC blocker (-3 dB at 4 Hz)
         let yl = l - self.dc[0] + 0.9995 * self.dc[1];
         let yr = r - self.dc[2] + 0.9995 * self.dc[3];
         self.dc = [l, yl, r, yr];
+        let thr = if self.enhanced { 0.64 } else { 0.7 };
+        let span = 1.0 - thr;
         let knee = |x: f32| {
             let a = x.abs();
-            if a <= 0.7 { x } else { (0.7 + 0.3 * soft((a - 0.7) / 0.3)).copysign(x) }
+            if a <= thr { x } else { (thr + span * soft((a - thr) / span)).copysign(x) }
         };
         let (l, r) = self.lim.tick(knee(yl), knee(yr));
         (l.clamp(-0.944, 0.944), r.clamp(-0.944, 0.944))
@@ -1985,6 +2162,9 @@ struct Channel {
     /// the optimiser's level on it, and its spread on the pan (1: as written)
     trim: f32,
     spread: f32,
+    /// gentle 1-pole low-cut (high-pass) on non-bass channels in enhanced mode
+    hp_k: f32,
+    hp_z: [f32; 2],
 }
 
 /// The chorus's line (21 ms), its delay and swing (s), and the swing's rate (Hz).
@@ -2046,6 +2226,8 @@ impl Channel {
             dph: [0.0, 0.37],
             trim: 1.0,
             spread: 1.0,
+            hp_k: 0.0,
+            hp_z: [0.0; 2],
         }
     }
 
@@ -2135,6 +2317,15 @@ impl Channel {
             for o in self.buf[..n].iter_mut() {
                 o[0] = self.filt[0].lp(o[0]);
                 o[1] = self.filt[1].lp(o[1]);
+            }
+        }
+        if self.hp_k > 0.0 {
+            let k = self.hp_k;
+            for o in self.buf[..n].iter_mut() {
+                self.hp_z[0] += (o[0] - self.hp_z[0]) * k;
+                self.hp_z[1] += (o[1] - self.hp_z[1]) * k;
+                o[0] -= self.hp_z[0];
+                o[1] -= self.hp_z[1];
             }
         }
         if self.width != 1.0 {
@@ -2336,6 +2527,7 @@ struct Synth {
     r2s: [f32; BLOCK],
     es: [f32; BLOCK],
     scb: [f32; BLOCK],
+    enhanced: bool,
 }
 
 /// `MUSICBOX_SOLO`'s channels (names, comma-separated: kick, snare, hat,
@@ -2349,14 +2541,46 @@ fn solo_mask() -> u32 {
 }
 
 impl Synth {
+    fn set_enhanced(&mut self, on: bool) {
+        self.enhanced = on;
+        self.rev.set_enhanced(on);
+        self.m.enhanced = on;
+        // gentle low-cuts clear low-end mud from non-bass channels while keeping
+        // kick, bass, drone and piano/pad warmth intact
+        const HP_HZ: [f32; NCH] = [
+            0.0,   // kick
+            85.0,  // snare
+            280.0, // hat
+            65.0,  // perc (toms stay full)
+            280.0, // cym
+            0.0,   // bass
+            70.0,  // pad
+            115.0, // arp
+            115.0, // lead
+            115.0, // bell
+            70.0,  // keys (piano left hand stays warm)
+            0.0,   // drone
+            90.0,  // fx
+        ];
+        for (ci, c) in self.ch.iter_mut().enumerate() {
+            let hz = if on { HP_HZ[ci] } else { 0.0 };
+            c.hp_k = if hz > 0.0 { 1.0 - (-std::f32::consts::TAU * hz / SR).exp() } else { 0.0 };
+            for v in &mut c.voices {
+                v.enhanced = on;
+            }
+        }
+    }
+
     /// Silences whatever rings (the voices, the drums, the reverbs' and the
     /// delay's tails), the settings kept: a piece to start on its own.
     fn hush(&mut self) {
         for c in &mut self.ch {
+            c.hp_z = [0.0; 2];
             for v in &mut c.voices {
                 v.on = false;
                 v.amp.stage = IDLE;
                 v.amp.level = 0.0;
+                v.tone_z = [0.0; 2];
             }
             for d in &mut c.dv {
                 d.on = false;
@@ -2370,6 +2594,9 @@ impl Synth {
             for a in r.al.iter_mut().chain(r.ar.iter_mut()) {
                 a.b.fill(0.0);
             }
+            r.pre.fill(0.0);
+            r.pre_i = 0;
+            r.hp_z = [0.0; 2];
         }
         for d in std::iter::once(&mut self.dly).chain(self.more.as_deref_mut()) {
             d.l.fill(0.0);
@@ -2470,6 +2697,7 @@ impl Synth {
             r2s: [0.0; BLOCK],
             es: [0.0; BLOCK],
             scb: [0.0; BLOCK],
+            enhanced: false,
         }
     }
 
@@ -2780,7 +3008,10 @@ fn halves(plan: &str) -> Vec<Harm> {
 
 /// A voicing of the pitch classes `pcs` (absolute) within [lo, hi], moving as
 /// little as it can from `prev` (close position, or drop-2 when `open`).
-fn voicing_pcs(pcs: &[i32], lo: i32, hi: i32, prev: &[i32], open: bool) -> Vec<i32> {
+/// When `smooth` is true (MORE mode), also minimizes voice-leading distance
+/// across chords of different sizes (triads <-> sevenths <-> ninths) and
+/// prefers smooth top-voice motion.
+fn voicing_pcs(pcs: &[i32], lo: i32, hi: i32, prev: &[i32], open: bool, smooth: bool) -> Vec<i32> {
     let k = pcs.len();
     let mean = |v: &[i32]| v.iter().sum::<i32>() as f32 / v.len().max(1) as f32;
     let centre = if prev.is_empty() { (lo + hi) as f32 / 2.0 } else { mean(prev) };
@@ -2807,7 +3038,13 @@ fn voicing_pcs(pcs: &[i32], lo: i32, hi: i32, prev: &[i32], open: bool) -> Vec<i
                 continue;
             }
             let cost = if prev.len() == k {
-                w.iter().zip(prev).map(|(a, b)| (a - b).abs() as f32).sum::<f32>()
+                let d: f32 = w.iter().zip(prev).map(|(a, b)| (a - b).abs() as f32).sum();
+                if smooth && k > 0 { d + 0.35 * (w[k - 1] - prev[k - 1]).abs() as f32 } else { d }
+            } else if smooth && !prev.is_empty() && k > 0 {
+                // Symmetric nearest-neighbor distance so triad <-> 7th <-> 9th transitions glide smoothly.
+                let a: f32 = w.iter().map(|&x| prev.iter().map(|&y| (x - y).abs()).min().unwrap_or(0) as f32).sum();
+                let b: f32 = prev.iter().map(|&y| w.iter().map(|&x| (x - y).abs()).min().unwrap_or(0) as f32).sum();
+                0.5 * (a + b) + 0.5 * (w[k - 1] - prev[prev.len() - 1]).abs() as f32
             } else {
                 (mean(&w) - centre).abs() * k as f32
             };
@@ -3418,6 +3655,7 @@ impl Song {
             dr: Drummer::default(),
             opts,
         };
+        s.set_enhanced(opts.varied);
         song.new_piece(s);
         song.section_start(s);
         song
@@ -3529,7 +3767,7 @@ impl Song {
         if pcs.len() > 5 {
             pcs.remove(2);
         }
-        voicing_pcs(&pcs, lo, hi, prev, open)
+        voicing_pcs(&pcs, lo, hi, prev, open, self.opts.varied)
     }
 
     /// Chord tones from `lo` upward over two octaves.
@@ -4014,7 +4252,11 @@ impl Song {
                 s.fx.wind_to = if tex && !self.rain { r.range(0.06, 0.12) } else { 0.0 };
                 s.fx.rain_to = if tex && self.rain { r.range(0.05, 0.1) } else { 0.0 };
                 if sec.kind == MAIN && r.chance(0.4) {
-                    self.phrase = make_melody(r, 0.3, 0, 11);
+                    self.phrase = if self.opts.varied {
+                        phrasing::arch_melody_16(r, 0.3, 0, 11, TU_LONG)
+                    } else {
+                        make_melody(r, 0.3, 0, 11)
+                    };
                 }
                 if r.chance(0.5) {
                     self.arp = make_arp(r);
@@ -4042,12 +4284,20 @@ impl Song {
                 self.arp = make_arp(r);
                 self.arp2 = make_arp(r);
                 if sec.kind == MAIN && r.chance(0.3) {
-                    self.phrase = make_melody(r, 0.55, -2, 9);
+                    self.phrase = if self.opts.varied {
+                        phrasing::arch_melody_16(r, 0.55, -2, 9, TU_SONG)
+                    } else {
+                        make_melody(r, 0.55, -2, 9)
+                    };
                 }
             }
             LOFI => {
                 if sec.kind == MAIN && r.chance(0.35) {
-                    self.phrase = make_melody(r, 0.35, -2, 8);
+                    self.phrase = if self.opts.varied {
+                        phrasing::arch_melody_16(r, 0.35, -2, 8, TU_SONG)
+                    } else {
+                        make_melody(r, 0.35, -2, 8)
+                    };
                 }
             }
             TAVERN => self.tavern_section(),
@@ -4135,13 +4385,36 @@ impl Song {
             let at = h as f32 * span(half);
             let next = if varied && end < limit { self.chord(end).mask(self.root) } else { 0 };
             let v = self.voicing(c, lo, hi, &self.pad_v, open);
+            let nv = v.len();
             for (i, &note) in v.iter().enumerate() {
-                let vv = vel * (1.0 - 0.05 * i as f32);
+                let balance = if varied && nv >= 3 {
+                    // Gently emphasize the bass and top voicing tones, softening muddy inner voices.
+                    if i == 0 {
+                        0.98
+                    } else if i + 1 == nv {
+                        0.96
+                    } else {
+                        0.85
+                    }
+                } else {
+                    1.0 - 0.05 * i as f32
+                };
+                let vv = vel * balance;
                 let extra = if !varied || next & (1 << note.rem_euclid(12)) != 0 { tail } else { 0.0 };
                 b.note(at, 0.0, ch, note, vv, len + extra, false);
             }
             self.pad_v = v;
         }
+    }
+
+    /// Macro-phrase dynamic breathing across an 8-bar section in MORE mode:
+    /// gently builds into bar 3-4 and peaks at bar 7-8 so sections breathe.
+    pub(super) fn phrase_dyn(&self) -> f32 {
+        if !self.opts.varied {
+            return 1.0;
+        }
+        const ARC: [f32; 8] = [0.95, 0.99, 1.04, 1.06, 0.97, 1.01, 1.06, 1.08];
+        ARC[self.sec_bar as usize % 8]
     }
 
     /// The melody's bar: the sixteen-bar melody (varied each time round)
@@ -4154,10 +4427,19 @@ impl Song {
         self.mel_pb = pb;
         self.mel_bar += 1;
         let tonic = self.tonic_near(self.lead_center);
+        let dyn_s = self.phrase_dyn();
         for played in self.melody_bar(&self.phrase, pb, self.ptrans) {
             let n = played.note;
             let j = self.rng.range(0.0, late);
-            b.note((n.step % 16) as f32, j, ch, tonic + played.pitch, n.vel * vel, n.len as f32 * legato, false);
+            b.note(
+                (n.step % 16) as f32,
+                j,
+                ch,
+                tonic + played.pitch,
+                n.vel * vel * dyn_s,
+                n.len as f32 * legato,
+                false,
+            );
         }
     }
 
@@ -4171,13 +4453,21 @@ impl Song {
         if answering {
             let pb = self.mel_pb;
             let mut busy = [false; 16];
-            let mut next_pitch = Vec::new();
-            for n in self.phrase.iter().filter(|n| n.step as u32 / 16 == pb) {
-                let st = (n.step % 16) as usize;
-                for x in busy[st..(st + n.len as usize).min(16)].iter_mut() {
-                    *x = true;
+            if self.opts.varied {
+                let phrase = self.phrase.clone();
+                for played in self.melody_bar(&phrase, pb, self.ptrans) {
+                    let st = (played.note.step % 16) as usize;
+                    for x in busy[st..(st + played.note.len as usize).min(16)].iter_mut() {
+                        *x = true;
+                    }
                 }
-                next_pitch.push((st, n.deg));
+            } else {
+                for n in self.phrase.iter().filter(|n| n.step as u32 / 16 == pb) {
+                    let st = (n.step % 16) as usize;
+                    for x in busy[st..(st + n.len as usize).min(16)].iter_mut() {
+                        *x = true;
+                    }
+                }
             }
             let mut st = 0;
             let mut figures = 0;
@@ -4186,17 +4476,43 @@ impl Song {
                 if run >= 4 && st % 2 == 0 {
                     let c = self.chord(i * 2 + (st >= 8) as u32);
                     let tones: Vec<i32> = self.arp_tones(c, base - 7).into_iter().filter(|&p| p <= base + 7).collect();
+                    if tones.is_empty() {
+                        st += run.max(1);
+                        continue;
+                    }
                     let k0 = nearest(&tones, self.guide.clamp(base - 7, base + 7)) as isize;
                     let up = self.rng.bit_chance();
-                    let sixteenths = run >= 6 && self.rng.chance(0.3);
-                    let (count, gap) = if sixteenths { (4, 1) } else { ((run / 2).min(3), 2) };
-                    for j in 0..count {
-                        let k = (k0 + if up { j as isize } else { -(j as isize) }).clamp(0, tones.len() as isize - 1);
-                        let p = tones[k as usize];
-                        let at = st + j * gap;
-                        let v = vel * if j == 0 { 1.0 } else { 0.85 };
-                        b.note(at as f32, self.rng.range(0.0, self.human), ch, p, v, gap as f32 * 0.9, false);
-                        self.guide = p;
+                    if self.opts.varied {
+                        let offsets: &[usize] = if run >= 6 && self.rng.chance(0.45) {
+                            &[0, 3, 4]
+                        } else if run >= 4 && self.rng.chance(0.35) {
+                            &[0, 2]
+                        } else {
+                            &[0, 2, 4]
+                        };
+                        let active: Vec<usize> = offsets.iter().copied().filter(|&o| o < run).collect();
+                        for (j, &o) in active.iter().enumerate() {
+                            let k =
+                                (k0 + if up { j as isize } else { -(j as isize) }).clamp(0, tones.len() as isize - 1);
+                            let p = tones[k as usize];
+                            let next_o = active.get(j + 1).copied().unwrap_or(run);
+                            let len = (next_o - o).max(1) as f32 * 0.88;
+                            let v = vel * if j == 0 { 0.95 } else { 0.8 };
+                            b.note((st + o) as f32, self.rng.range(0.0, self.human), ch, p, v, len, false);
+                            self.guide = p;
+                        }
+                    } else {
+                        let sixteenths = run >= 6 && self.rng.chance(0.3);
+                        let (count, gap) = if sixteenths { (4, 1) } else { ((run / 2).min(3), 2) };
+                        for j in 0..count {
+                            let k =
+                                (k0 + if up { j as isize } else { -(j as isize) }).clamp(0, tones.len() as isize - 1);
+                            let p = tones[k as usize];
+                            let at = st + j * gap;
+                            let v = vel * if j == 0 { 1.0 } else { 0.85 };
+                            b.note(at as f32, self.rng.range(0.0, self.human), ch, p, v, gap as f32 * 0.9, false);
+                            self.guide = p;
+                        }
                     }
                     figures += 1;
                     st += run;
@@ -4220,7 +4536,19 @@ impl Song {
                 if cands.is_empty() {
                     continue;
                 }
-                let p = cands[nearest(&cands, if self.guide == 0 { base } else { self.guide })];
+                let prev = if self.guide == 0 { base } else { self.guide };
+                let p = if self.opts.varied && half > 0 && self.chord(half - 1) != c {
+                    cands
+                        .iter()
+                        .copied()
+                        .min_by_key(|&q| {
+                            let d = (q - prev).abs();
+                            if d == 0 { 3 } else { d }
+                        })
+                        .unwrap_or(cands[0])
+                } else {
+                    cands[nearest(&cands, prev)]
+                };
                 let mut n = 1;
                 while n < 4 && self.chord(half + n) == c {
                     n += 1;
@@ -4261,7 +4589,14 @@ impl Song {
             }
             _ => {
                 // new last two bars, home again
-                let cad = make_cell(r, 32, 0.45, self.prange.0, self.prange.1, true);
+                let cad = if self.opts.varied {
+                    let (lo, hi) = self.prange;
+                    let home = (((lo + hi) as f32 / 14.0).round() as i32 * 7).clamp(lo, hi);
+                    let start = (home + r.pick(&[2, 3, 4])).clamp(lo, hi);
+                    phrasing::arch_cell(r, 2, 16, 4, 0.45, lo, hi, true, TU_SONG, start, (start + 2).min(hi), home)
+                } else {
+                    make_cell(r, 32, 0.45, self.prange.0, self.prange.1, true)
+                };
                 self.phrase.retain(|n| n.step < 224);
                 self.phrase.extend(cad.iter().map(|n| MNote { step: n.step + 224, ..*n }));
             }
@@ -4318,7 +4653,11 @@ impl Song {
             });
         }
         self.plan.push(Sec { kind: OUTRO, bars: 4, mask: core | L_DRONE | L_TEX, energy: 0.35 });
-        self.phrase = make_melody(r, 0.3, 0, 11);
+        self.phrase = if self.opts.varied {
+            phrasing::arch_melody_16(r, 0.3, 0, 11, TU_LONG)
+        } else {
+            make_melody(r, 0.3, 0, 11)
+        };
         self.arp = make_arp(r);
         self.arp2 = make_arp(r);
         self.arp_rate = r.pick(&[2, 2, 1]);
@@ -4534,7 +4873,11 @@ impl Song {
         self.bass = new_bass(r, self.mode, self.bass_style);
         self.bass2 = mutate_bass(r, &self.bass, self.mode, 3);
         self.period = r.pick(&[8.0, 16.0, 24.0, 32.0]);
-        self.hook = make_cell(r, 16, 0.45, 0, 9, false);
+        self.hook = if self.opts.varied {
+            phrasing::arch_cell(r, 1, 16, 4, 0.45, 0, 9, false, TU_HOOK, 0, 5, 2)
+        } else {
+            make_cell(r, 16, 0.45, 0, 9, false)
+        };
         self.lead_center = r.pick(&[67, 69, 72]);
         sounds_techno(r, s, self.bass_style);
         self.band = band_techno(r, s, self.bass_style == 0);
@@ -4764,7 +5107,11 @@ impl Song {
         self.arp2 = make_arp(r);
         self.arp_rate = r.pick(&[1, 1, 2]);
         self.lead_center = r.pick(&[72, 74, 76]);
-        self.phrase = make_melody(r, 0.55, -2, 9);
+        self.phrase = if self.opts.varied {
+            phrasing::arch_melody_16(r, 0.55, -2, 9, TU_SONG)
+        } else {
+            make_melody(r, 0.55, -2, 9)
+        };
         self.prange = (-2, 9);
         sounds_synthwave(r, s);
         self.band = band_synthwave(r, s);
@@ -4950,7 +5297,11 @@ impl Song {
         self.perc = std::array::from_fn(|i| if i % 2 == 1 { 0.35 } else { 0.0 });
         self.perc2 = std::array::from_fn(|i| [0.0, 0.3, 0.2, 0.35][i % 4]);
         self.lead_center = r.pick(&[72, 74, 76]);
-        self.phrase = make_melody(r, 0.4, -2, 8);
+        self.phrase = if self.opts.varied {
+            phrasing::arch_melody_16(r, 0.4, -2, 8, TU_SONG)
+        } else {
+            make_melody(r, 0.4, -2, 8)
+        };
         self.anticipated = false;
         sounds_lofi(r, s);
         self.band = band_lofi(r, s);
@@ -5252,7 +5603,7 @@ impl Song {
             b.hit(0.0, 0.0, CH_CYM, 0, 0.8);
             b.note(0.0, 0.0, CH_BASS, root, 1.0, 3.0, false);
             let pcs: Vec<i32> = h.pcs().iter().map(|p| (tonic_pc + p).rem_euclid(12)).collect();
-            for &n in &voicing_pcs(&pcs, 55, 70, &self.keys_v, false) {
+            for &n in &voicing_pcs(&pcs, 55, 70, &self.keys_v, false, self.opts.varied) {
                 b.note(0.0, 0.0, CH_KEYS, n, 0.9, 3.0, false);
             }
             let t = tune + if tune - self.pk.tonic > 6 { 0 } else { 12 };
@@ -5323,7 +5674,7 @@ impl Song {
         // the pah: the chord, short and bright (a seventh as its shell)
         let iv: &[i32] = if h.q == Q_DOM7 { &[0, 4, 10] } else { &q_iv(h.q)[..3] };
         let pcs: Vec<i32> = iv.iter().map(|x| (tonic_pc + h.root + x).rem_euclid(12)).collect();
-        let v = voicing_pcs(&pcs, 55, 70, &self.keys_v, false);
+        let v = voicing_pcs(&pcs, 55, 70, &self.keys_v, false, self.opts.varied);
         for (st, acc) in [(2.0, 1.0), (6.0, 0.9)] {
             for &n in &v {
                 b.note(st, 0.0, CH_KEYS, n, (0.5 + 0.25 * e) * acc, 1.0, false);
@@ -6933,9 +7284,9 @@ impl Song {
             }
         };
         let v = [
-            voicing_pcs(&pcs, 57, 72, &self.keys_v, false),
-            voicing_pcs(&pcs, 55, 70, &self.pad_v, false),
-            voicing_pcs(&pcs, 52, 67, &self.sk.piano_v, false),
+            voicing_pcs(&pcs, 57, 72, &self.keys_v, false, self.opts.varied),
+            voicing_pcs(&pcs, 55, 70, &self.pad_v, false, self.opts.varied),
+            voicing_pcs(&pcs, 52, 67, &self.sk.piano_v, false, self.opts.varied),
         ];
         match self.sk.end {
             SKE_HOLD => {
@@ -8350,7 +8701,7 @@ impl Song {
                     .iter()
                     .map(|x| (self.root + c.root + x).rem_euclid(12))
                     .collect();
-                let v = voicing_pcs(&pcs, tune - 5, tune + 9, &self.mc.sus_v, false);
+                let v = voicing_pcs(&pcs, tune - 5, tune + 9, &self.mc.sus_v, false, self.opts.varied);
                 let len = hold[hh] as f32 * bs as f32 / 2.0 + 0.5;
                 for &p in &v {
                     b.note(hh as f32 * bs as f32 / 2.0, 0.0, CH_DRONE, p, 0.35 + 0.1 * sec.energy, len, false);
@@ -8466,6 +8817,7 @@ impl Song {
                 tune + 9,
                 &self.mc.sus_v,
                 false,
+                self.opts.varied,
             );
             for &p in &v {
                 b.note(0.0, 0.0, CH_DRONE, p, 0.5, bs as f32 + 0.5, false);
