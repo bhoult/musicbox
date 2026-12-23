@@ -217,41 +217,6 @@ pub(super) fn fill_steps(shape: u8, j: u32, n: u32, beat: u32) -> bool {
     }
 }
 
-/// A hook of eight bars that is not one bar eight times: the hook, its
-/// answer (the hook moved, its end turned), the hook, the hook's end
-/// turned; then the same again to a close on the tonic.
-pub(super) fn sy_hook(r: &mut Rng, bs: u32, beat: u32, density: f32, lo: i32, hi: i32) -> Vec<MNote> {
-    let h = sy_cell(r, 1, bs, beat, density, lo, hi, false, TU_HOOK);
-    let turned = |r: &mut Rng, v: &[MNote]| {
-        let mut v = v.to_vec();
-        for n in v.iter_mut().rev().take(2) {
-            n.deg = (n.deg + r.pick(&[-2, -1, 1, 2])).clamp(lo, hi);
-        }
-        v
-    };
-    let by = r.pick(&[1, -1, 2, -2]);
-    let ans = turned(r, &moved(&h, by, lo, hi));
-    let end = turned(r, &h);
-    let mut close = h.clone();
-    if let Some(n) = close.last_mut() {
-        let mut t = (n.deg as f32 / 7.0).round() as i32 * 7;
-        if t > hi {
-            t -= 7;
-        }
-        if t < lo {
-            t += 7;
-        }
-        n.deg = t;
-        n.len = (bs - n.step as u32).max(1) as u16;
-    }
-    let bars = [&h, &ans, &h, &end, &h, &ans, &h, &close];
-    let mut v = Vec::new();
-    for (k, bar) in bars.iter().enumerate() {
-        v.extend(bar.iter().map(|n| MNote { step: n.step + (bs * k as u32) as u16, ..*n }));
-    }
-    v
-}
-
 impl Song {
     /// A style's drum lines as this piece plays them (`var`: A or B;
     /// `guest`: a mix's styled drummer's).
@@ -426,7 +391,12 @@ impl Song {
                 // a cell of two bars written anew: the second or the third, or the close
                 let c = if r.chance(0.35) { 3 } else { r.pick(&[1u32, 2]) };
                 let d = if k == 1 { st.density.1 } else { st.density.0 } * if c == 3 { 0.8 } else { 1.0 };
-                let fresh = sy_cell(r, 2, bs, beat, d, lo, hi, c == 3, st.tune);
+                let mid = (lo + hi) / 2;
+                let home = ((mid as f32 / 7.0).round() as i32 * 7).clamp(lo, hi);
+                let start = r.pick(&[home, home + 2, home + 4]).clamp(lo, hi);
+                let peak = (start + r.pick(&[2, 3, 4])).min(hi);
+                let end = if c == 3 { home } else { (home + r.pick(&[2, 4])).clamp(lo, hi) };
+                let fresh = phrasing::arch_cell(r, 2, bs, beat, d, lo, hi, c == 3, st.tune, start, peak, end);
                 let cell = 2 * bs;
                 v.retain(|n| n.step as u32 / cell != c);
                 v.extend(fresh.iter().map(|n| MNote { step: n.step + (cell * c) as u16, ..*n }));
