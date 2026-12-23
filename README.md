@@ -87,7 +87,7 @@ A change waits for the next bar line, or the next beat when bars are long, and t
 
 ## The window
 
-![The window: mariachi drummed by techno, on network instruments; the song's id with COPY, PASTE, the favorite's star and FAVORITES, the equalizer, the transport, the four settings, the genre selector under its switch, EFFECTS and the volume](docs/window.png)
+![The window: mariachi drummed by techno, on the synthesiser; the song's id with COPY, PASTE, the favorite's star and FAVORITES, the equalizer, the transport, the four settings, the genre selector under its switch, EFFECTS and the volume](docs/window.png)
 
 `--gui` or G opens it. It has six parts:
 

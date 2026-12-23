@@ -25,7 +25,7 @@ const COLORS: [(u32, u32); music::GENRES.len()] = [
     (0xD8708A, 0xE8B98A), // orchestra
     (0xF0604F, 0xFFB347), // rock
     (0xE879B0, 0x8FE3C0), // 60s
-    (0xE58A4C, 0xF7D880), // 70s
+    (0xB4BC5E, 0xF0A050), // 70s
     (0xFF6FB5, 0x5CE1FF), // 80s
     (0x988AF5, 0x5FE0B0), // 90s
     (0x6FB7FF, 0xE6F3FF), // 2000s

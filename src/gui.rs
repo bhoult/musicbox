@@ -814,7 +814,10 @@ impl Gui {
             TEXT
         } else if msg.is_some() {
             0xFF6B5F
-        } else if st.note.is_some() || (self.waiting && now.bpm <= 0.0) {
+        } else if st.note.is_some() {
+            // (not the genre's colour: a red one's would read as a fault)
+            TEXT
+        } else if self.waiting && now.bpm <= 0.0 {
             self.accent
         } else {
             DIM
@@ -937,7 +940,8 @@ impl Gui {
         let plain = st.msg.is_none() && self.note.is_none() && st.note.is_none();
         let typing = self.edit.is_some() && self.edit_song;
         let bars = now.bars as i32;
-        let pips = plain && !typing && !now.stopped && !now.section.is_empty() && now.bpm > 0.0 && (1..=32).contains(&bars);
+        let pips =
+            plain && !typing && !now.stopped && !now.section.is_empty() && now.bpm > 0.0 && (1..=32).contains(&bars);
         let (mut line, color) = self.status(now, st, pips);
         let pips = pips && m + font::width(&line, 1) + 8 + bars * 4 + bars / 2 <= w - m - nw - 12;
         if !pips {
@@ -1443,7 +1447,13 @@ impl Gui {
         let shown = if auto { clock(now.planned) } else { show_length(st.length).to_uppercase() };
         let vx = x + sw;
         let vw = x1 - sw - vx;
-        self.text(vx + (vw - font::width(&shown, 1)) / 2, y + (bh - 7) / 2, &shown, if auto { DIM } else { self.accent }, 1);
+        self.text(
+            vx + (vw - font::width(&shown, 1)) / 2,
+            y + (bh - 7) / 2,
+            &shown,
+            if auto { DIM } else { self.accent },
+            1,
+        );
         self.button(x1 - sw, y, sw, bh, "+", PLAIN, None, Action::Longer(1), None);
         self.tip(Some((x1 - sw, y, x1, y + bh)), "Songs 15 seconds longer.", "]");
         y += pitch;
@@ -1526,7 +1536,11 @@ impl Gui {
                     Action::SetDrums(Some(g)),
                 )
             } else {
-                (if g == st.primary { look::deep(look::color(g)) } else { PLAIN }, (Some(g) == st.drums).then_some(AMBER), Action::SetGenre(g))
+                (
+                    if g == st.primary { look::deep(look::color(g)) } else { PLAIN },
+                    (Some(g) == st.drums).then_some(AMBER),
+                    Action::SetGenre(g),
+                )
             };
             self.button(bx, by, bw, bh, name, fill, mark, left, Some(Action::SetDrums(Some(g))));
             // (its colour, at its left edge)

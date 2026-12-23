@@ -16964,7 +16964,7 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
     live.ctl.hand_over(mix);
     let to = gain(live.ctl.volume.load(Ordering::Relaxed));
     for (o, x) in out.iter_mut().zip(at_gain(buf, was.unwrap_or(to), to)) {
-        *o = x;
+        *o = x.clamp(-1.0, 1.0);
     }
     *was = Some(to);
     // (the displays show the music as made, whatever the volume)

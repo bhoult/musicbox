@@ -24,6 +24,10 @@ const SHOTS = {
   tip: { ...DESK, id: 'rock.3.0.1.sv', at: 30, mouse: [330, 556] },
   stopped: { ...DESK, id: 'rock.3.0.1.sv', at: 30, stopped: true },
   large: { w: 1920, h: 1080, dpr: 1, id: 'gamelan.4.0.1.sv', at: 36 },
+  drums: { ...DESK, id: '70s+polka.3.0.1.sv', at: 30, click: [500, 527] },
+  fault: { ...DESK, id: 'rock.3.0.1.sv', at: 30, say: ['no song\'s id on the clipboard', 1] },
+  note: { ...DESK, id: 'rock.3.0.1.sv', at: 30, say: ['copied rock.3.0.1.sv', 0] },
+  handdrums: { ...HAND, id: 'western+polka.6.0.1.sv', at: 24, tab: 1 },
   start: { ...DESK, id: 'celtic.7.0.1.sv', at: 1, waiting: true },
   small: { w: 480, h: 300, dpr: 1, id: 'synthwave.9.0.1.sv', at: 30 },
   hand: { ...HAND, id: 'celtic+ska.2817.0.2.sv', at: 16 },
@@ -137,6 +141,11 @@ if (out === '--time') {
     }
     for (const k of shot.keys ?? '') x.mb_ui_key(k.charCodeAt(0), 0);
     if (shot.mouse) x.mb_ui_motion(...shot.mouse);
+    if (shot.click) {
+      x.mb_ui_button(1, ...shot.click, 1);
+      x.mb_ui_button(0, ...shot.click, 1);
+    }
+    if (shot.say) withText(x, shot.say[0], (p, n) => x.mb_ui_say(u, shot.say[1], p, n));
     if (shot.stopped) x.mb_set_playing(s.w, 0);
     for (let i = 0; i < (shot.stopped ? 90 : 45); i++) s.step(true);
     const [w, h] = [x.mb_ui_width(), x.mb_ui_height()];
