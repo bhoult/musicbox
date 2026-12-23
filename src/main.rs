@@ -6,6 +6,7 @@ mod app;
 mod favorites;
 mod font;
 mod gui;
+mod look;
 mod mp3;
 mod music;
 mod net;

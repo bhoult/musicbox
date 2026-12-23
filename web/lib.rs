@@ -25,6 +25,8 @@ mod favorites;
 mod font;
 #[path = "../src/gui.rs"]
 mod gui;
+#[path = "../src/look.rs"]
+mod look;
 #[path = "../src/mp3.rs"]
 mod mp3;
 #[path = "../src/music.rs"]
@@ -927,10 +929,7 @@ pub unsafe extern "C" fn mb_ui_state(u: *mut Ui) -> *const u8 {
 pub unsafe extern "C" fn mb_ui_frame(u: *mut Ui) -> *const u8 {
     let u = unsafe { ui(u) };
     let Ui { gui, st, now, tap, page, started, .. } = u;
-    if !*started {
-        let how = if gui.touch() { "TAP TO START THE MUSIC" } else { "CLICK OR PRESS A KEY TO START THE MUSIC" };
-        st.msg = Some((how.into(), Instant::now()));
-    }
+    gui.waiting = !*started;
     for a in gui.events() {
         match act(a, now, st, page) {
             Some(Action::Copy) => match now.sid {
@@ -987,6 +986,12 @@ pub unsafe extern "C" fn mb_ui_text_len(u: *mut Ui) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn mb_ui_picture() -> *const u8 {
     sdl::page::shown(|px, _, _| px.as_ptr())
+}
+
+/// Whether the picture has changed (1) since this was last asked.
+#[unsafe(no_mangle)]
+pub extern "C" fn mb_ui_changed() -> u32 {
+    sdl::page::changed() as u32
 }
 
 #[unsafe(no_mangle)]

@@ -92,6 +92,18 @@ pub fn draw(px: &mut [u32], w: i32, h: i32, x: i32, y: i32, s: &str, rgb: u32, s
     for (i, c) in s.bytes().enumerate() {
         let Some(g) = glyph(c) else { continue };
         let gx = x + i as i32 * ADVANCE * scale;
+        // (whole in the picture, at its own size: no pixel to check)
+        if scale == 1 && gx >= 0 && y >= 0 && gx + 5 <= w && y + 7 <= h {
+            for (row, bits) in FONT[g].iter().enumerate() {
+                let at = ((y + row as i32) * w + gx) as usize;
+                for (col, p) in px[at..at + 5].iter_mut().enumerate() {
+                    if bits & (0x10 >> col) != 0 {
+                        *p = 0xFF00_0000 | rgb;
+                    }
+                }
+            }
+            continue;
+        }
         for (row, bits) in FONT[g].iter().enumerate() {
             for col in 0..5 {
                 if bits & (0x10 >> col) == 0 {

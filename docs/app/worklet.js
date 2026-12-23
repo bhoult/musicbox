@@ -3,6 +3,8 @@
 // as each chunk starts.
 
 const AHEAD = 0.4 * 48000;
+const FADE = 1 / 144;
+const FALL = Math.exp(-1 / 48);
 
 class Musicbox extends AudioWorkletProcessor {
   constructor() {
@@ -12,6 +14,11 @@ class Musicbox extends AudioWorkletProcessor {
     this.queued = 0;
     this.asked = 0;
     this.src = null;
+    // the last frame played, and how loud what comes is let through: an
+    // underrun fades out from the one and what follows it fades in (3 ms),
+    // so that neither clicks
+    this.last = [0, 0];
+    this.up = 1;
     this.port.onmessage = (e) => {
       this.src = e.data.port;
       this.src.onmessage = (ev) => {
@@ -52,9 +59,19 @@ class Musicbox extends AudioWorkletProcessor {
         this.at = 0;
       }
     }
-    // (an underrun: silence till more comes)
-    l.fill(0, i);
-    if (r) r.fill(0, i);
+    for (let k = 0; k < i && this.up < 1; k++) {
+      this.up = Math.min(1, this.up + FADE);
+      l[k] *= this.up;
+      if (r) r[k] *= this.up;
+    }
+    if (i) this.last = [l[i - 1], r ? r[i - 1] : 0];
+    // (an underrun: down to silence till more comes)
+    for (; i < l.length; i++) {
+      this.last = this.last.map((x) => (Math.abs(x) < 1e-5 ? 0 : x * FALL));
+      l[i] = this.last[0];
+      if (r) r[i] = this.last[1];
+      this.up = 0;
+    }
     this.ask();
     return true;
   }

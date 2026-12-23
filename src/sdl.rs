@@ -11,7 +11,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 const SDL_INIT_AUDIO: u32 = 0x10;
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_INIT_EVENTS: u32 = 0x4000;
-const AUDIO_S16LSB: u16 = 0x8010;
+const AUDIO_F32LSB: u16 = 0x8120;
 const SDL_WINDOW_RESIZABLE: u32 = 0x20;
 const SDL_WINDOW_ALLOW_HIGHDPI: u32 = 0x2000;
 const SDL_WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
@@ -27,6 +27,14 @@ pub const SDL_MOUSEMOTION: u32 = 0x400;
 pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 pub const SDL_MOUSEBUTTONUP: u32 = 0x402;
 pub const SDL_MOUSEWHEEL: u32 = 0x403;
+const SDL_RENDER_TARGETS_RESET: u32 = 0x2000;
+const SDL_RENDER_DEVICE_RESET: u32 = 0x2001;
+const SDL_WINDOWEVENT_SHOWN: u8 = 1;
+const SDL_WINDOWEVENT_HIDDEN: u8 = 2;
+const SDL_WINDOWEVENT_EXPOSED: u8 = 3;
+const SDL_WINDOWEVENT_MINIMIZED: u8 = 7;
+const SDL_WINDOWEVENT_MAXIMIZED: u8 = 8;
+const SDL_WINDOWEVENT_RESTORED: u8 = 9;
 pub const SDL_WINDOWEVENT_LEAVE: u8 = 11;
 pub const SDL_WINDOWEVENT_CLOSE: u8 = 14;
 pub const SDL_BUTTON_LEFT: u8 = 1;
@@ -186,7 +194,7 @@ struct AudioSpec {
     userdata: *mut c_void,
 }
 
-/// A sound output: SDL calls the callback for 16-bit stereo on its own audio
+/// A sound output: SDL calls the callback for 32-bit float stereo on its own audio
 /// thread, which it runs at real-time priority where the system allows
 /// (RealtimeKit), ahead of everything else on a busy machine.
 pub struct AudioOut {
@@ -209,7 +217,7 @@ impl AudioOut {
             }
             let want = AudioSpec {
                 freq: rate as c_int,
-                format: AUDIO_S16LSB,
+                format: AUDIO_F32LSB,
                 channels: 2,
                 silence: 0,
                 samples: frames,
@@ -278,6 +286,11 @@ pub struct Window {
     /// and whether the picture is a hand's (`picture`)
     touch: bool,
     compact: bool,
+    /// the picture last shown (the same again is not sent again; emptied
+    /// when the system may have lost it), and whether there is anything to
+    /// see it on (not minimised, nor hidden)
+    shown: std::cell::RefCell<Vec<u32>>,
+    visible: std::cell::Cell<bool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -328,6 +341,8 @@ impl Window {
                 fullscreen: false,
                 touch,
                 compact: touch,
+                shown: Default::default(),
+                visible: std::cell::Cell::new(true),
             };
             w.fit()?;
             Ok(w)
@@ -382,6 +397,10 @@ impl Window {
         self.touch
     }
 
+    pub fn visible(&self) -> bool {
+        self.visible.get()
+    }
+
     pub fn can_fullscreen(&self) -> bool {
         true
     }
@@ -392,6 +411,12 @@ impl Window {
         if self.tex.is_null() || px.len() < (self.w * self.h) as usize {
             return;
         }
+        let mut shown = self.shown.borrow_mut();
+        if *shown == px {
+            return;
+        }
+        shown.clear();
+        shown.extend_from_slice(px);
         unsafe {
             SDL_UpdateTexture(self.tex, std::ptr::null(), px.as_ptr() as *const c_void, (self.w * 4) as c_int);
             SDL_RenderClear(self.ren);
@@ -441,7 +466,25 @@ impl Window {
 
     pub fn poll(&self) -> Option<Event> {
         let mut ev = Event::new();
-        if unsafe { SDL_PollEvent(&mut ev) } != 0 { Some(ev) } else { None }
+        if unsafe { SDL_PollEvent(&mut ev) } == 0 {
+            return None;
+        }
+        // (the window shown, uncovered, moved to another screen, resized; or
+        // the renderer's textures lost: the picture sent whole again)
+        if ev.kind == SDL_WINDOWEVENT || ev.kind == SDL_RENDER_TARGETS_RESET || ev.kind == SDL_RENDER_DEVICE_RESET {
+            self.shown.borrow_mut().clear();
+        }
+        if ev.kind == SDL_WINDOWEVENT {
+            match ev.window_event() {
+                SDL_WINDOWEVENT_HIDDEN | SDL_WINDOWEVENT_MINIMIZED => self.visible.set(false),
+                SDL_WINDOWEVENT_SHOWN
+                | SDL_WINDOWEVENT_EXPOSED
+                | SDL_WINDOWEVENT_MAXIMIZED
+                | SDL_WINDOWEVENT_RESTORED => self.visible.set(true),
+                _ => {}
+            }
+        }
+        Some(ev)
     }
 }
 
@@ -490,6 +533,9 @@ pub mod page {
         static ASKS: RefCell<Vec<Ask>> = const { RefCell::new(Vec::new()) };
         /// the picture as last shown (RGBA, as the canvas takes it), and its size
         static SHOWN: RefCell<(Vec<u8>, u32, u32)> = const { RefCell::new((Vec::new(), 0, 0)) };
+        /// the same as the window drew it, and whether it has changed since
+        /// the page last asked
+        static DRAWN: RefCell<(Vec<u32>, bool)> = const { RefCell::new((Vec::new(), false)) };
     }
 
     fn event(kind: u32, f: impl FnOnce(&mut [u8; 52])) {
@@ -594,6 +640,11 @@ pub mod page {
         })
     }
 
+    /// Whether the picture has changed since this was last asked.
+    pub fn changed() -> bool {
+        DRAWN.with(|d| std::mem::take(&mut d.borrow_mut().1))
+    }
+
     fn ask(a: Ask) {
         ASKS.with(|v| v.borrow_mut().push(a));
     }
@@ -629,13 +680,33 @@ pub mod page {
             DEVICE.with(|d| d.get().1)
         }
 
-        /// `px` (0xAARRGGBB) as the canvas takes it (R, G, B, A).
+        pub fn visible(&self) -> bool {
+            true
+        }
+
+        /// `px` (0xAARRGGBB) as the canvas takes it (R, G, B, A); the same
+        /// picture again left as it is.
         pub fn present(&self, px: &[u32]) {
+            let same = DRAWN.with(|d| {
+                let mut d = d.borrow_mut();
+                let same = d.0 == px && SHOWN.with(|s| (s.borrow().1, s.borrow().2) == (self.w, self.h));
+                if !same {
+                    d.0.clear();
+                    d.0.extend_from_slice(px);
+                    d.1 = true;
+                }
+                same
+            });
+            if same {
+                return;
+            }
             SHOWN.with(|s| {
                 let mut s = s.borrow_mut();
                 let n = (self.w * self.h) as usize;
-                s.0.clear();
-                s.0.extend(px.iter().take(n).flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]));
+                s.0.resize(4 * n, 0xFF);
+                for (o, &p) in s.0.chunks_exact_mut(4).zip(px) {
+                    o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+                }
                 (s.1, s.2) = (self.w, self.h);
             });
         }

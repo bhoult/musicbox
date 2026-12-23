@@ -8,7 +8,7 @@ Music made up as it plays, without end, in 28 genres and any pair of them. It pl
 
 **[Play it in your browser](https://bhoult.github.io/musicbox/)**, or on your phone: no install; it plays recordings of real instruments, fetched as each genre needs them, or a synthesiser with nothing to fetch.
 
-[![The browser version, the desktop's window drawn in the page: celtic music with ska drums, its tunes by the network and its instruments recorded; the song's id with COPY, PASTE, the favorite's star and FAVORITES, the song's bar, the equalizer, the transport, the length, the four settings, the genre selector under its MUSIC BY and DRUMS BY switch, the effects and the volume](docs/web.png)](https://bhoult.github.io/musicbox/)
+[![The browser version, the desktop's window drawn in the page, in the green of celtic music, its instruments recorded; the song's id with COPY, PASTE, the favorite's star and FAVORITES, the song's bar, the equalizer, the transport, the length, the four settings, the genre selector under its MUSIC BY and DRUMS BY switch, the effects and the volume](docs/web.png)](https://bhoult.github.io/musicbox/)
 
 As it comes, no AI model makes any of the sound or the music, and no song is sampled. The music comes from a composer that is ordinary code: for each genre, rules for its scales, chords, rhythms, song forms and who plays what, and a random number generator choosing among them. It is generated at random and without end by software that an AI wrote. A genre and a seed always give the same music.
 
@@ -91,14 +91,16 @@ A change waits for the next bar line, or the next beat when bars are long, and t
 
 `--gui` or G opens it. It has six parts:
 
-- **What is playing:** the genres and the song's id (click it to copy it), with COPY, PASTE, a star (lit when the song is a favorite: click to keep it or let it go) and FAVORITES at the name's right ([below](#copy-paste-and-favorites)), then the terminal's song line, less the time, which the bar below shows. A genre or drummer just chosen shows at the line's right until the next bar brings it in.
-- **Where in the song:** a bar to click, or drag and let go, to go to a point in the song, between buttons 10 s back and on, and the time played of the song's length.
-- **The equalizer:** what the speakers are playing, in LED bars from 35 Hz to 16 kHz with peak markers. Each bar is the loudest part of its band in an 85 ms window, tilted up 3 dB an octave so the highs show.
-- **The transport and the length:** BACK, STOP / START, NEXT SONG and EXPORT MP3 (R replays the song, as BACK does after its first seconds), then the songs' length: AUTO (each song as long as it was written), a slider from 0:30 to 10:00 (drag it, click it, or turn the mouse wheel over it), and a field to type a length into (click it, or press T).
+- **What is playing:** the genres and the song's id (click it to copy it), with COPY, PASTE, a star (lit when the song is a favorite: click to keep it or let it go) and FAVORITES at the name's right ([below](#copy-paste-and-favorites)), and EXPORT MP3, then the terminal's song line, less the time, which the bar below shows; the section's bars are a row of pips, lit up to the one playing. A genre or drummer just chosen shows at the line's right until the next bar brings it in.
+- **The transport and where in the song:** BACK, STOP / START and NEXT SONG (R replays the song, as BACK does after its first seconds), then a bar to click, or drag and let go, to go to a point in the song, between buttons 10 s back and on, and the time played of the song's length.
+- **The equalizer:** what the speakers are playing, in LED bars from 35 Hz to 16 kHz with peak markers. Each bar is the loudest part of its band in an 85 ms window, tilted up 3 dB an octave so the highs show. Above the bars the notes just played rise and fade, like the holes in a music box's paper strip: the bars that stood out from those beside them, a row every 85 ms.
+- **The songs' length**, after the settings below where there is room: AUTO (each song as long as it was written), a slider from 0:30 to 10:00 (drag it, click it, or turn the mouse wheel over it), and a field to type a length into (click it, or press T).
 - **How it is made:** VARIETY (LESS, MORE), TUNING (AS WRITTEN, OPTIMISED), TUNES (RULES, NETWORK) and INSTRUMENTS (SYNTH, RECORDED, NETWORK), as W, O, M and I have them. A choice that does something for the genre playing is underlined in the accent colour.
-- **The genre selector:** all 28 genres in one grid, under a switch for what a click on one sets: MUSIC BY (the genre that writes the music, lit blue in the grid) or DRUMS BY (the genre on drums, lit amber). Click DRUMS BY, then any genre, and it drums for the music; the music's own genre there gives it its own drums back. Whichever is not being chosen is underlined in the grid. A right-click on a genre puts it on drums either way, and Up and Down step the drummer. Below are buttons for FULLSCREEN (F or F11), CLOSE (Esc), QUIT (Q), KEYS (? or F1) and EFFECTS (A: underlined when one is turned), and the VOLUME: a slider from 0 to 100% (drag it, click it, or turn the mouse wheel over it).
+- **The genre selector:** all 28 genres in one grid, under a switch for what a click on one sets: MUSIC BY (the genre that writes the music, lit in its own colour in the grid) or DRUMS BY (the genre on drums, lit amber). Click DRUMS BY, then any genre, and it drums for the music; the music's own genre there gives it its own drums back. Whichever is not being chosen is underlined in the grid. A right-click on a genre puts it on drums either way, and Up and Down step the drummer. Below are buttons for FULLSCREEN (F or F11), CLOSE (Esc), QUIT (Q), KEYS (? or F1) and EFFECTS (A: underlined when one is turned), and the VOLUME: a slider from 0 to 100% (drag it, click it, or turn the mouse wheel over it).
 
 EFFECTS opens the six [effects](#effects) over the top of the equalizer, a slider each with ALL 100% to put them back; FAVORITES opens the list of favorites in its place, a click on one playing it and its X letting it go. Esc puts either away.
+
+Each genre has its own colour (`src/look.rs`), at the left of its button. The window takes on the colour of the genre playing, turning to the next one's as its music comes in.
 
 The keys work in the window too. The buttons leave them out: rest the mouse on anything and it says what it does and its keys, and ? lists them all. Closing the window leaves the music playing in the terminal. Without a terminal (a launcher, say), closing it quits.
 
@@ -106,13 +108,13 @@ The picture is drawn on the CPU and scaled up by a whole number, so its pixel fo
 
 ### In a hand
 
-![The page on a phone: celtic with ska on drums, the song's bar, the transport, the tabs and the grid of genres with DRUMS chosen](docs/phone.png)
+![The page on a phone: celtic, the song's bar, the equalizer, the transport, the tabs and the grid of genres](docs/phone.png)
 
 `--touch` opens the window laid out for a finger, as the page lays itself out on a phone or a tablet (and in any window too narrow for the desk's). Nothing in it needs a right button, a wheel or a keyboard:
 
 - **What is playing**, at the top: the genre and its drummer, the song's line, a star that keeps the song among the favorites, and the song's bar to drag.
 - **The equalizer**, where the screen has room for one (a phone held on its side shows it beside the selector).
-- **BACK, STOP and NEXT SONG**, a row of their own.
+- **BACK, STOP and NEXT**, a row of their own.
 - **Five tabs**, and under them the one chosen:
   - MUSIC: the grid of genres; a tap has one write the music.
   - DRUMS: the same grid; a tap puts one on drums (the music's own genre: its own drums again).
@@ -371,7 +373,8 @@ uv run tools/validate/balance.py             # the band styles' balance, a chann
 | `src/spectrum.rs` | the equalizer's FFT and bars |
 | `src/app.rs` | what the actions do, for the terminal, the window and the page alike, and what they show besides the music |
 | `src/term.rs` | the command line's display and keys |
-| `src/gui.rs`, `src/font.rs` | the window, and its 5x7 font (from FRAKTAL256) |
+| `src/gui.rs`, `src/look.rs`, `src/font.rs` | the window, its colours and icons, and its 5x7 font (from FRAKTAL256) |
+| `tools/look/shoot.mjs` | pictures of the window at every size, and how long it takes to draw, from the page's module in node |
 | `src/sdl.rs` | the SDL2 calls: the sound device, the window and the clipboard; in the browser, the page's canvas in the window's place |
 | `src/favorites.rs` | the favorites, and finding a song's id in what was pasted |
 | `src/mp3.rs` | MP3s, by LAME's library, loaded when wanted |

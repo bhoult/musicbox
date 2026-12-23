@@ -88,6 +88,10 @@ pub struct Spectrum {
     pub peaks: Vec<f32>,
     held: Vec<f32>,
     last: Option<Instant>,
+    /// the frame read, and each band's bins (or, narrower than one, where
+    /// between two its middle is) and tilt, for as many bars as last time
+    x: Vec<f32>,
+    bands: Vec<(usize, usize, f32, f32)>,
 }
 
 impl Spectrum {
@@ -107,14 +111,17 @@ impl Spectrum {
             peaks: Vec::new(),
             held: Vec::new(),
             last: None,
+            x: vec![0.0; N],
+            bands: Vec::new(),
         }
     }
 
     /// Analyses what is playing now into `n` bars.
     pub fn update(&mut self, tap: &Tap, n: usize) {
-        let mut x = vec![0.0f32; N];
+        let mut x = std::mem::take(&mut self.x);
         tap.window(&mut x);
         self.analyse(&x, n);
+        self.x = x;
     }
 
     /// `x` (N frames, mono) into `n` bars, falling from the last ones by the time since.
@@ -126,29 +133,34 @@ impl Spectrum {
             self.bars = vec![0.0; n];
             self.peaks = vec![0.0; n];
             self.held = vec![0.0; n];
+            let hz = self.rate / N as f32;
+            let edge = |b: usize| LO * (HI / LO).powf(b as f32 / n as f32);
+            self.bands = (0..n)
+                .map(|b| {
+                    let (f0, f1) = (edge(b), edge(b + 1));
+                    let fc = (f0 * f1).sqrt();
+                    let (k0, k1) = ((f0 / hz).round() as usize, (f1 / hz).round() as usize);
+                    (k0, k1, fc / hz, TILT_DB * (fc / PIVOT).log2())
+                })
+                .collect();
         }
         for i in 0..N {
             self.re[i] = x.get(i).copied().unwrap_or(0.0) * self.window[i];
             self.im[i] = 0.0;
         }
         self.fft.run(&mut self.re, &mut self.im);
-        let hz = self.rate / N as f32;
         let power = |k: usize| self.re[k] * self.re[k] + self.im[k] * self.im[k];
         for b in 0..n {
-            let f0 = LO * (HI / LO).powf(b as f32 / n as f32);
-            let f1 = LO * (HI / LO).powf((b + 1) as f32 / n as f32);
-            let (k0, k1) = ((f0 / hz).round() as usize, (f1 / hz).round() as usize);
+            let (k0, k1, c, tilt) = self.bands[b];
             // the band's loudest bin; a band narrower than a bin reads the
             // bins either side of its middle, interpolated
             let p = if k1 > k0 {
                 (k0..k1.min(N / 2)).map(power).fold(0.0f32, f32::max)
             } else {
-                let c = (f0 * f1).sqrt() / hz;
                 let (k, t) = (c.floor() as usize, c.fract());
                 power(k) * (1.0 - t) + power((k + 1).min(N / 2)) * t
             };
-            let fc = (f0 * f1).sqrt();
-            let db = 10.0 * (p * self.scale).max(1e-12).log10() + TILT_DB * (fc / PIVOT).log2();
+            let db = 10.0 * (p * self.scale).max(1e-12).log10() + tilt;
             let h = ((db - FLOOR_DB) / (TOP_DB - FLOOR_DB)).clamp(0.0, 1.0);
             self.bars[b] = h.max(self.bars[b] - FALL * dt);
             if self.bars[b] >= self.peaks[b] {

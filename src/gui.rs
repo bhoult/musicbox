@@ -18,11 +18,15 @@
 //! the favorites, the export) and how the music is made. Rows are a
 //! finger's height; a finger acts when it lifts, and one that stays on
 //! something is told what it does.
+//! It takes the colour of the genre playing (`look`), and above the
+//! equalizer's bars the notes just played rise like a music box's strip.
 //! Drawn on the CPU into a small picture that SDL scales up by a whole number.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::font::{self, ADVANCE};
+use crate::look::{self, BG, Icon, TEXT, mix};
 use crate::sdl::{self, Window};
 use crate::spectrum::{self, Spectrum};
 use crate::tap::{Now, Tap};
@@ -117,21 +121,23 @@ impl Tab {
 /// A row in a hand: a finger's height, with the gap under it.
 const ROW: i32 = 24;
 
-const BG: u32 = 0x0E1116;
 const PANEL: u32 = 0x141A21;
-const TEXT: u32 = 0xEBEEF5;
 const DIM: u32 = 0x8C96A5;
 const FAINT: u32 = 0x5C6573;
-const ACCENT: u32 = 0x5FD3C6;
 const AMBER: u32 = 0xF2B544;
 const LED_OFF: u32 = 0x1B232C;
 const PEAK: u32 = 0xF4F6FA;
 const TIP: u32 = 0x1F2630;
 const EDGE: u32 = 0x3A4350;
-/// A button's colour, and under the mouse: plain, lit (chosen), the drummer.
+/// A button's colour, and under the mouse: plain, the drummer (one chosen
+/// has the genre's: `Gui::lit`).
 const PLAIN: (u32, u32) = (0x30353F, 0x4A5160);
-const LIT: (u32, u32) = (0x2A5FC1, 0x3F78E0);
 const DRUM: (u32, u32) = (0x8A5A12, 0xA8701C);
+/// How long a button clicked stays down.
+const CLICKED: Duration = Duration::from_millis(130);
+/// The equalizer's strip: how often a row of it is punched, and its most rows.
+const PUNCH: Duration = Duration::from_millis(85);
+const STRIP: usize = 64;
 /// How long the mouse rests on something before it says what it does, and
 /// how long a finger stays on it (longer: a slow tap is still a tap).
 const TIP_DELAY: Duration = Duration::from_millis(450);
@@ -211,6 +217,22 @@ pub struct Gui {
     finger: bool,
     press: Option<(Rect, Action)>,
     tipped: bool,
+    /// the button last clicked, and when (drawn down a moment)
+    clicked: Option<(Rect, Instant)>,
+    /// the colours of the genre playing: its own, the equalizer's top, and
+    /// a chosen button's; on their way there since the last frame
+    tint: look::Tint,
+    accent: u32,
+    hot: u32,
+    lit: (u32, u32),
+    last: Option<Instant>,
+    /// the strip above the equalizer's bars, as a music box's paper is
+    /// punched: the bars that stood out (0 to 1, how loud), a row for each
+    /// moment past, the newest first
+    strip: VecDeque<Vec<f32>>,
+    punched: Option<Instant>,
+    /// the music waits to be started (the page's, before its first click)
+    pub waiting: bool,
 }
 
 /// An option of a choice of how the music is made: its label, the settings
@@ -319,6 +341,15 @@ impl Gui {
             finger: false,
             press: None,
             tipped: false,
+            clicked: None,
+            tint: look::Tint::default(),
+            accent: TEXT,
+            hot: TEXT,
+            lit: PLAIN,
+            last: None,
+            strip: VecDeque::new(),
+            punched: None,
+            waiting: false,
         })
     }
 
@@ -435,6 +466,7 @@ impl Gui {
         if finger {
             self.press = Some((r, a));
         } else {
+            self.clicked = Some((r, Instant::now()));
             self.fire(a, v);
         }
     }
@@ -475,6 +507,7 @@ impl Gui {
             && at.is_some_and(|at| inside(Some(r), at))
             && !self.tipped
         {
+            self.clicked = Some((r, Instant::now()));
             self.fire(a, v);
         }
         (self.mouse, self.hover, self.finger) = (None, None, false);
@@ -695,6 +728,10 @@ impl Gui {
     pub fn draw(&mut self, tap: &Tap, now: &Now, st: &State) {
         let (w, h) = self.win.size();
         let (w, h) = (w as i32, h as i32);
+        // (nothing to see it: minimised, say)
+        if !self.win.visible() {
+            return;
+        }
         if (w, h) != (self.w, self.h) {
             (self.w, self.h) = (w, h);
             self.px = vec![0; (w * h) as usize];
@@ -703,6 +740,12 @@ impl Gui {
             self.title = st.id();
             self.win.set_title(&format!("musicbox: {}", music::name(st.id()).to_lowercase()));
         }
+        let dt = self.last.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.25));
+        self.last = Some(Instant::now());
+        // (the genre's playing: the colours change as the music does)
+        let playing = if now.bpm > 0.0 { now.id } else { st.id() };
+        (self.accent, self.hot) = self.tint.step(music::parts(playing).0, dt);
+        self.lit = look::deep(self.accent);
         self.px.fill(0xFF00_0000 | BG);
         self.buttons.clear();
         self.tips.clear();
@@ -733,8 +776,9 @@ impl Gui {
 
     /// The line under the song's name, and its colour: a song's id being
     /// typed, a word on what went wrong, a note (an export, a copy), else
-    /// the song: which, its meter, tempo, key and where in it.
-    fn status(&self, now: &Now, st: &State) -> (String, u32) {
+    /// the song: which, its meter, tempo, key and where in it (`pips`: its
+    /// section alone, for the bars of it to be drawn after).
+    fn status(&self, now: &Now, st: &State, pips: bool) -> (String, u32) {
         let msg = st.msg.as_ref().or(self.note.as_ref());
         let typing = self.edit.as_ref().filter(|_| self.edit_song);
         let line = match msg {
@@ -753,7 +797,9 @@ impl Gui {
                     let key = now.key.strip_suffix('b').map_or(now.key.to_string(), |k| format!("{k} FLAT"));
                     s += &format!("  /  {key} {}", now.mode);
                 }
-                if !now.section.is_empty() {
+                if pips && !now.section.is_empty() {
+                    s += &format!("  /  {}", now.section);
+                } else if !now.section.is_empty() {
                     s += &format!("  /  {} {} OF {}", now.section, now.bar.max(1), now.bars);
                 }
                 if now.stopped {
@@ -761,18 +807,23 @@ impl Gui {
                 }
                 s
             }
+            None if self.waiting => format!("{} TO START THE MUSIC", self.how_to_start()),
             None => "STARTING".into(),
         };
         let color = if typing.is_some() {
             TEXT
         } else if msg.is_some() {
             0xFF6B5F
-        } else if st.note.is_some() {
-            ACCENT
+        } else if st.note.is_some() || (self.waiting && now.bpm <= 0.0) {
+            self.accent
         } else {
             DIM
         };
         (line, color)
+    }
+
+    fn how_to_start(&self) -> &'static str {
+        if self.win.touch() { "TAP" } else { "CLICK OR PRESS A KEY" }
     }
 
     /// The window at a desk (see the top of the file).
@@ -781,7 +832,7 @@ impl Gui {
         let m = 8;
 
         // what is playing, and its id (a click on it copies it)
-        self.text(m, m, "MUSICBOX", ACCENT, 2);
+        self.text(m, m, "MUSICBOX", self.accent, 2);
         let mut right = now.sid.map_or_else(|| format!("SEED {}", st.seed), |id| format!("SONG {id}"));
         if !st.sampled {
             right += "  NO RECORDINGS";
@@ -810,7 +861,7 @@ impl Gui {
         // keep it, the favorites
         let kept = now.sid.is_some_and(|id| st.favorites.has(&id));
         let n = st.favorites.ids().len();
-        let ids: [(&str, Action, String, &'static str, bool); 4] = [
+        let ids: [(&str, Action, String, &'static str, bool); 5] = [
             (
                 "COPY",
                 Action::Copy,
@@ -848,6 +899,18 @@ impl Gui {
                 "",
                 self.panel == Some(Panel::Favorites),
             ),
+            (
+                "EXPORT MP3",
+                Action::Export,
+                if WEB {
+                    "Save the whole song playing as an MP3, named by its id. It is made again from its start, so the music plays on."
+                } else {
+                    "Save the whole song playing as an MP3 in ~/Music/musicbox, named by its id. It is made again from its start, so the music plays on."
+                }
+                .into(),
+                "X",
+                false,
+            ),
         ];
         let iw = ids.iter().map(|b| font::width(b.0, 1) + 10).sum::<i32>() - 2;
         let big = if font::width(&music::name(playing), 2) + iw + 24 <= w - 2 * m { 2 } else { 1 };
@@ -862,7 +925,7 @@ impl Gui {
         let by = y + (7 * big - 13) / 2;
         for (label, a, help, key, lit) in ids {
             let bw = font::width(label, 1) + 8;
-            self.button(bx, by, bw, 13, label, if lit { LIT } else { PLAIN }, None, a, None);
+            self.button(bx, by, bw, 13, label, if lit { self.lit } else { PLAIN }, None, a, None);
             self.tip(Some((bx, by, bx + bw, by + 13)), help, key);
             bx += bw + 2;
         }
@@ -870,37 +933,62 @@ impl Gui {
         let next = (playing != st.id()).then(|| format!("NEXT: {}", music::name(st.id())));
         let nw = next.as_ref().map_or(0, |n| font::width(n, 1));
         y += 7 * big + 6;
-        let (line, color) = self.status(now, st);
-        self.text(m, y, &line, color, 1);
+        // (the section's bars as pips, where nothing else has the line)
+        let plain = st.msg.is_none() && self.note.is_none() && st.note.is_none();
+        let typing = self.edit.is_some() && self.edit_song;
+        let bars = now.bars as i32;
+        let pips = plain && !typing && !now.stopped && !now.section.is_empty() && now.bpm > 0.0 && (1..=32).contains(&bars);
+        let (mut line, color) = self.status(now, st, pips);
+        let pips = pips && m + font::width(&line, 1) + 8 + bars * 4 + bars / 2 <= w - m - nw - 12;
+        if !pips {
+            line = self.status(now, st, false).0;
+        }
+        let lw = self.text(m, y, &line, color, 1);
+        if pips {
+            for b in 0..bars {
+                // (every fourth bar begins a phrase: a gap before it)
+                let px = m + lw + 5 + b * 4 + b / 4 * 2;
+                let c = if b + 1 < now.bar as i32 { mix(BG, self.accent, 0.5) } else { EDGE };
+                self.rect(px, y, 3, 7, if b + 1 == now.bar.max(1) as i32 { self.accent } else { c });
+            }
+            let r = (m + lw, y - 2, m + lw + 5 + bars * 4 + bars / 4 * 2, y + 9);
+            self.tip(Some(r), format!("Bar {} of the {bars} in this section of the song.", now.bar.max(1)), "");
+        }
         if let Some(next) = next {
             self.rect(w - m - nw - 12, y - 2, nw + 12, 11, BG);
-            self.text(w - m - nw, y, &next, ACCENT, 1);
+            self.text(w - m - nw, y, &next, self.accent, 1);
         }
         let y = y + 14;
 
-        // where in the song it is: a bar to click or drag to a point in it,
-        // between buttons 10 s back and on
-        let bh = 13;
+        // the transport, and where in the song it is: a bar to click or drag
+        // to a point in it, between buttons 10 s back and on
+        let bh = 15;
+        let mut x = m;
+        for (i, (icon, label, a, help, key)) in transport(now.stopped, w >= 600).into_iter().enumerate() {
+            // (stop and start as wide as each other: nothing moves)
+            let bw = font::width(if i == 1 { "START" } else { label }, 1) + 21;
+            self.icon_button(x, y, bw, bh, icon, label, a);
+            self.tip(Some((x, y, x + bw, y + bh)), help, key);
+            x += bw + 2;
+        }
+        x += 8;
         let seek = crate::SEEK_SECS;
-        let lw = font::width("<< 10 S", 1) + 8;
-        self.button(m, y, lw, bh, "<< 10 S", PLAIN, None, Action::Seek(-seek), None);
-        self.tip(Some((m, y, m + lw, y + bh)), "10 seconds back.", ",");
-        let rw = font::width("10 S >>", 1) + 8;
-        self.button(w - m - rw, y, rw, bh, "10 S >>", PLAIN, None, Action::Seek(seek), None);
-        self.tip(Some((w - m - rw, y, w - m, y + bh)), "10 seconds on.", ".");
+        let sw = font::width("-10 S", 1) + 8;
+        let tw = font::width("00:00 / 00:00", 1);
+        self.button(x, y, sw, bh, "-10 S", PLAIN, None, Action::Seek(-seek), None);
+        self.tip(Some((x, y, x + sw, y + bh)), "10 seconds back.", ",");
+        let on = w - m - tw - 8 - sw;
+        self.button(on, y, sw, bh, "+10 S", PLAIN, None, Action::Seek(seek), None);
+        self.tip(Some((on, y, on + sw, y + bh)), "10 seconds on.", ".");
         self.span = if now.length > 0.0 { now.length } else { now.planned }.max(1.0);
         let at = self.scrub.unwrap_or(now.elapsed).min(self.span);
         let time = format!("{} / {}", clock(at), clock(self.span));
-        let tw = font::width("00:00 / 00:00", 1);
-        let (bx0, bx1) = (m + lw + 8, (w - m - rw - tw - 16).max(m + lw + 48));
+        let (bx0, bx1) = (x + sw + 6, on - 6);
         self.bar = Some((bx0, y, bx1, y + bh));
         self.tip(self.bar, "Where the song is: click or drag to go anywhere in it.", "");
-        self.rect(bx0, y + 4, bx1 - bx0, 5, 0x30353F);
-        let hx = bx0 + (at / self.span * (bx1 - bx0 - 1) as f64).round() as i32;
-        self.rect(bx0, y + 4, hx - bx0, 5, if self.scrub.is_some() { AMBER } else { ACCENT });
-        self.rect(hx - 1, y + 1, 3, bh - 2, TEXT);
-        self.text(bx1 + 8, y + 3, &time, DIM, 1);
-        self.tip(Some((bx1 + 8, y, bx1 + 8 + tw, y + bh)), "How far into the song, and how long it is.", "");
+        self.song_bar(at, (bx0, y, bx1, y + bh), 5);
+        self.text(w - m - font::width(&time, 1), y + 4, &time, DIM, 1);
+        self.tip(Some((w - m - tw, y, w - m, y + bh)), "How far into the song, and how long it is.", "");
         let top = y + bh + 6;
 
         // the selector, from the bottom up
@@ -910,44 +998,21 @@ impl Gui {
         let rows = |n: i32| (n + cols - 1) / cols;
         let ng = music::GENRES.len() as i32;
         // (the settings' row in two when the picture is narrow)
-        let made_lines = if made_width() > w - 2 * m { 2 } else { 1 };
-        let height = 2 * (bh + 8) + (made_lines - 1) * (bh + 4) + 11 + rows(ng) * (bh + gap) + 4 + bh;
+        let (made_lines, made_end) = made_lines(w - 2 * m);
+        // (the songs' length after them, where the last line has room)
+        let beside = w - 2 * m - made_end >= 14 + LENGTH_W;
+        let height = made_lines * (bh + 4) + 4 + if beside { 0 } else { bh + 4 } + 11 + rows(ng) * (bh + gap) + 4 + bh;
         let mut y = h - m - height;
         let bottom = y - 6;
 
-        // the transport, and the songs' length
-        let mut x = m;
-        let keys: [(&str, Action, &str, &str); 4] = [
-            ("BACK", Action::Back, "Back to this song's start; in its first 3 seconds, to the song before.", "B"),
-            if now.stopped {
-                ("START", Action::Play, "Play on from where it stopped.", "S")
-            } else {
-                ("STOP", Action::Play, "Stop the music, holding it where it is.", "S")
-            },
-            (
-                "NEXT SONG",
-                Action::Skip,
-                "On to the next song: a new one, or after going back, the one you came from.",
-                "SPACE",
-            ),
-            (
-                "EXPORT MP3",
-                Action::Export,
-                "Save the whole song playing as an MP3 in ~/Music/musicbox, named by its id. It is made again from its start, so the music plays on.",
-                "X",
-            ),
-        ];
-        for (i, (label, a, help, key)) in keys.into_iter().enumerate() {
-            // (the transport together, the export apart)
-            if i == 3 {
-                x += 8;
-            }
-            let bw = font::width(label, 1) + 8;
-            self.button(x, y, bw, bh, label, PLAIN, None, a, None);
-            self.tip(Some((x, y, x + bw, y + bh)), help, key);
-            x += bw + if i < 2 { 2 } else { 6 };
-        }
-        x += 10;
+        // how the music is made, and the songs' length
+        y = self.made(st, m, w - m, y, bh);
+        let mut x = if beside {
+            m + made_end + 14
+        } else {
+            y += bh + 4;
+            m
+        };
         let lw = self.text(x, y + 3, "LENGTH", DIM, 1);
         self.tip(
             Some((x, y, x + lw, y + bh)),
@@ -957,7 +1022,7 @@ impl Gui {
         x += lw + 6;
         let auto = st.length <= 0.0;
         let aw = font::width("AUTO", 1) + 8;
-        self.button(x, y, aw, bh, "AUTO", if auto { LIT } else { PLAIN }, None, Action::SetLength(0.0), None);
+        self.button(x, y, aw, bh, "AUTO", if auto { self.lit } else { PLAIN }, None, Action::SetLength(0.0), None);
         self.tip(Some((x, y, x + aw, y + bh)), "Each song as long as it was written: about two minutes.", "[ ]");
         x += aw + 8;
         let fw = font::width("00:00", 1) + 10;
@@ -977,16 +1042,14 @@ impl Gui {
         self.field = Some((fx, y, fx + fw, y + bh));
         self.tip(self.field, "Click it and type a length, then Enter: 3:30, 3.5m, 210s (up to an hour) or auto.", "T");
         let editing = self.edit.is_some() && !self.edit_song;
-        self.rect(fx, y, fw, bh, if editing { ACCENT } else { 0x30353F });
+        self.rect(fx, y, fw, bh, if editing { self.accent } else { 0x30353F });
         self.rect(fx + 1, y + 1, fw - 2, bh - 2, PANEL);
         let shown = match self.edit.as_ref().filter(|_| !self.edit_song) {
             Some(t) => format!("{}_", t.to_uppercase()),
             None => show_length(st.length).to_uppercase(),
         };
         let tw = font::width(&shown, 1);
-        self.text(fx + (fw - tw).max(4) / 2, y + 3, &shown, if editing { TEXT } else { ACCENT }, 1);
-        y += bh + 8;
-        y = self.made(st, m, w - m, y, bh);
+        self.text(fx + (fw - tw).max(4) / 2, y + 3, &shown, if editing { TEXT } else { self.accent }, 1);
         y += bh + 8;
 
         // the genres, under a switch for what a click on one sets: the
@@ -998,9 +1061,9 @@ impl Gui {
             let lw = self.text(x, y, label, if drums == on_drums { TEXT } else { DIM }, 1);
             let name = music::GENRES[if drums { st.drums.unwrap_or(st.primary) } else { st.primary }];
             let (fill, mark) = match (drums, drums == on_drums) {
-                (false, true) => (LIT, None),
+                (false, true) => (look::deep(look::color(st.primary)), None),
                 (true, true) => (DRUM, None),
-                (false, false) => (PLAIN, Some(LIT.1)),
+                (false, false) => (PLAIN, Some(look::color(st.primary))),
                 (true, false) => (PLAIN, st.drums.map(|_| AMBER)),
             };
             let bx = x + lw + 6;
@@ -1054,7 +1117,7 @@ impl Gui {
             let fx = a == Action::EffectsPanel;
             let (fill, mark) = if fx {
                 let turned = st.effects != music::Effects::default();
-                (if self.panel == Some(Panel::Effects) { LIT } else { PLAIN }, turned.then_some(ACCENT))
+                (if self.panel == Some(Panel::Effects) { self.lit } else { PLAIN }, turned.then_some(self.accent))
             } else {
                 (PLAIN, None)
             };
@@ -1114,8 +1177,19 @@ impl Gui {
         // for them, less on a short screen; the selector's other parts need
         // 150 at least
         const PLAYS: i32 = 125;
-        let room = if side { h - 2 * m - ROW } else { h - 2 * m - PLAYS - ROW };
-        let pitch = (room / rows).clamp(16, ROW);
+        const NAME: i32 = 19;
+        const EQ: i32 = 48;
+        let mut room = if side { h - 2 * m - ROW } else { h - 2 * m - PLAYS - ROW };
+        // (a phone upright: the program's own name, then a little of each
+        // row's height, given up for an equalizer)
+        let brief = !side && room < rows * ROW + EQ;
+        if brief {
+            room += NAME;
+        }
+        let mut pitch = (room / rows).clamp(16, ROW);
+        if brief && room >= rows * (ROW - 2) + 26 {
+            pitch = ((room - EQ) / rows).clamp(ROW - 2, ROW);
+        }
         let body = if side { room } else { (rows * pitch).max(150.min(room)) };
         let (plays, sel) = if side {
             ((m, m, w - 2 * m - sel_w, h - m), (w - m - sel_w, m, w - m, h - m))
@@ -1123,37 +1197,40 @@ impl Gui {
             let top = h - m - ROW - body;
             ((m, m, w - m, top - 4), (m, top, w - m, h - m))
         };
-        self.playing(tap, now, st, plays);
+        self.playing(tap, now, st, plays, brief);
         self.selector(now, st, sel, cols, pitch);
     }
 
     /// What plays, in `r`: the name, a star to keep the song, the genre and
     /// its drummer, the song's line (two lines of it), its bar to drag, and
     /// at the foot the transport, with the equalizer between where there is
-    /// room for one.
-    fn playing(&mut self, tap: &Tap, now: &Now, st: &State, r: Rect) {
+    /// room for one. `brief`: without the program's own name.
+    fn playing(&mut self, tap: &Tap, now: &Now, st: &State, r: Rect, brief: bool) {
         let (x0, y0, x1, y1) = r;
         let click = self.click();
-        self.text(x0, y0, "MUSICBOX", ACCENT, 2);
+        if !brief {
+            self.text(x0, y0, "MUSICBOX", self.accent, 2);
+        }
         let kept = now.sid.is_some_and(|id| st.favorites.has(&id));
         let (sw, sh) = (30, 18);
-        self.button(x1 - sw, y0 - 2, sw, sh, "*", if kept { LIT } else { PLAIN }, None, Action::Keep, None);
+        self.button(x1 - sw, y0 - 2, sw, sh, "*", if kept { self.lit } else { PLAIN }, None, Action::Keep, None);
         let help = if kept {
             format!("One of your favorites. {click} to let it go.")
         } else {
             "Keep this song among your favorites: SONG lists them, to play again.".into()
         };
         self.tip(Some((x1 - sw, y0 - 2, x1, y0 - 2 + sh)), help, "K");
-        let mut y = y0 + 19;
+        let mut y = if brief { y0 } else { y0 + 19 };
+        let head = y;
         let playing = if now.bpm > 0.0 { now.id } else { st.id() };
         let (p, d) = music::parts(playing);
         let name = music::GENRES[p];
-        let big = if font::width(name, 2) <= x1 - x0 { 2 } else { 1 };
+        let big = if font::width(name, 2) <= x1 - x0 - if brief { sw + 4 } else { 0 } { 2 } else { 1 };
         self.text(x0, y + (2 - big) * 3, name, TEXT, big);
         y += 17;
         // its drummer; or the music asked for, from the next bar
         if playing != st.id() {
-            self.text(x0, y, &format!("NEXT: {}", music::name(st.id())), ACCENT, 1);
+            self.text(x0, y, &format!("NEXT: {}", music::name(st.id())), self.accent, 1);
         } else if let Some(d) = d {
             let lw = self.text(x0, y, "WITH ", DIM, 1);
             let nw = self.text(x0 + lw, y, music::GENRES[d], AMBER, 1);
@@ -1162,12 +1239,12 @@ impl Gui {
             self.text(x0, y, "ON ITS OWN DRUMS", FAINT, 1);
         }
         self.tip(
-            Some((x0, y0 + 19, x1, y + 9)),
+            Some((x0, head, x1 - sw, y + 9)),
             "The genre that writes the music, and the one on drums: MUSIC and DRUMS below choose them.",
             "",
         );
         y += 12;
-        let (line, color) = self.status(now, st);
+        let (line, color) = self.status(now, st, false);
         let cols = ((x1 - x0) / ADVANCE).max(10) as usize;
         for (i, l) in lines_of(&line, cols).iter().take(2).enumerate() {
             self.text(x0, y + i as i32 * 10, l, color, 1);
@@ -1182,10 +1259,7 @@ impl Gui {
         let (bx0, bx1) = (x0, x1 - tw - 8);
         self.bar = Some((bx0, y, bx1, y + bh));
         self.tip(self.bar, "Where the song is: drag to go anywhere in it.", ", .");
-        self.rect(bx0, y + 7, bx1 - bx0, 6, 0x30353F);
-        let hx = bx0 + (at / self.span * (bx1 - bx0 - 1) as f64).round() as i32;
-        self.rect(bx0, y + 7, hx - bx0, 6, if self.scrub.is_some() { AMBER } else { ACCENT });
-        self.rect(hx - 2, y + 2, 5, bh - 4, TEXT);
+        self.song_bar(at, (bx0, y, bx1, y + bh), 6);
         self.text(x1 - font::width(&time, 1), y + 7, &time, DIM, 1);
         self.tip(Some((bx1 + 8, y, x1, y + bh)), "How far into the song, and how long it is.", "");
         y += bh + 4;
@@ -1195,22 +1269,10 @@ impl Gui {
         if ty - 4 - y >= 22 {
             self.equalizer(tap, x0, y, x1, ty - 4);
         }
-        let keys: [(&str, Action, &str, &str); 3] = [
-            ("BACK", Action::Back, "Back to this song's start; in its first 3 seconds, to the song before.", "B"),
-            if now.stopped {
-                ("START", Action::Play, "Play on from where it stopped.", "S")
-            } else {
-                ("STOP", Action::Play, "Stop the music, holding it where it is.", "S")
-            },
-            (
-                "NEXT SONG",
-                Action::Skip,
-                "On to the next song: a new one, or after going back, the one you came from.",
-                "SPACE",
-            ),
-        ];
-        for ((label, a, help, key), (bx, bw)) in keys.into_iter().zip(across(x0, x1, 3, 2)) {
-            self.button(bx, ty, bw, th, label, PLAIN, None, a, None);
+        for ((icon, label, a, help, key), (bx, bw)) in
+            transport(now.stopped, x1 - x0 >= 250).into_iter().zip(across(x0, x1, 3, 2))
+        {
+            self.icon_button(bx, ty, bw, th, icon, label, a);
             self.tip(Some((bx, ty, bx + bw, ty + th)), help, key);
         }
     }
@@ -1225,19 +1287,19 @@ impl Gui {
         let line = match (self.panel, self.tab) {
             (Some(_), _) => EDGE,
             (None, Tab::Drums) => DRUM.0,
-            (None, _) => LIT.0,
+            (None, _) => self.lit.0,
         };
         self.rect(x0, y0 + ROW - 3, x1 - x0, 2, line);
         for (i, ((tab, label, help), (bx, tw))) in Tab::ALL.into_iter().zip(across(x0, x1, 5, 2)).enumerate() {
             let on = self.tab == tab && self.panel.is_none();
             let fill = match (on, tab) {
                 (true, Tab::Drums) => DRUM,
-                (true, _) => LIT,
+                (true, _) => self.lit,
                 _ => PLAIN,
             };
             let mark = match tab {
                 Tab::Drums if !on => st.drums.map(|_| AMBER),
-                Tab::Sound => turned.then_some(ACCENT),
+                Tab::Sound => turned.then_some(self.accent),
                 _ => None,
             };
             self.button(bx, y0, tw, ROW - 4, label, fill, mark, Action::Tab(i as u8), None);
@@ -1277,7 +1339,7 @@ impl Gui {
             aw,
             pitch - 2,
             label,
-            if turned { LIT } else { PLAIN },
+            if turned { self.lit } else { PLAIN },
             None,
             Action::ResetEffects,
             None,
@@ -1357,7 +1419,7 @@ impl Gui {
         for row in rows {
             let n = row.len() as i32;
             for ((label, a, help, key, lit), (bx, bw)) in row.into_iter().zip(across(x0, x1, n, 2)) {
-                self.button(bx, y, bw, bh, label, if lit { LIT } else { PLAIN }, None, a, None);
+                self.button(bx, y, bw, bh, label, if lit { self.lit } else { PLAIN }, None, a, None);
                 self.tip(Some((bx, y, bx + bw, y + bh)), help, key);
             }
             y += pitch;
@@ -1372,7 +1434,7 @@ impl Gui {
         );
         let aw = font::width("AUTO", 1) + 12;
         let mut x = x0 + lw + 6;
-        self.button(x, y, aw, bh, "AUTO", if auto { LIT } else { PLAIN }, None, Action::SetLength(0.0), None);
+        self.button(x, y, aw, bh, "AUTO", if auto { self.lit } else { PLAIN }, None, Action::SetLength(0.0), None);
         self.tip(Some((x, y, x + aw, y + bh)), "Each song as long as it was written: about two minutes.", "[ ]");
         x += aw + 6;
         let sw = ((x1 - x - 44) / 2).clamp(20, 34);
@@ -1381,7 +1443,7 @@ impl Gui {
         let shown = if auto { clock(now.planned) } else { show_length(st.length).to_uppercase() };
         let vx = x + sw;
         let vw = x1 - sw - vx;
-        self.text(vx + (vw - font::width(&shown, 1)) / 2, y + (bh - 7) / 2, &shown, if auto { DIM } else { ACCENT }, 1);
+        self.text(vx + (vw - font::width(&shown, 1)) / 2, y + (bh - 7) / 2, &shown, if auto { DIM } else { self.accent }, 1);
         self.button(x1 - sw, y, sw, bh, "+", PLAIN, None, Action::Longer(1), None);
         self.tip(Some((x1 - sw, y, x1, y + bh)), "Songs 15 seconds longer.", "]");
         y += pitch;
@@ -1460,13 +1522,16 @@ impl Gui {
             let (fill, mark, left) = if drums {
                 (
                     if g == drummer { DRUM } else { PLAIN },
-                    (g == st.primary && g != drummer).then_some(LIT.1),
+                    (g == st.primary && g != drummer).then_some(look::color(g)),
                     Action::SetDrums(Some(g)),
                 )
             } else {
-                (if g == st.primary { LIT } else { PLAIN }, (Some(g) == st.drums).then_some(AMBER), Action::SetGenre(g))
+                (if g == st.primary { look::deep(look::color(g)) } else { PLAIN }, (Some(g) == st.drums).then_some(AMBER), Action::SetGenre(g))
             };
             self.button(bx, by, bw, bh, name, fill, mark, left, Some(Action::SetDrums(Some(g))));
+            // (its colour, at its left edge)
+            let own = if fill == PLAIN { mix(PLAIN.0, look::color(g), 0.6) } else { look::color(g) };
+            self.rect(bx, by + 1, 2, bh - 2, own);
             let pname = music::GENRES[st.primary];
             let help = match (drums, g == st.primary, g == drummer) {
                 (false, true, _) => format!("{name} writes the music."),
@@ -1545,7 +1610,7 @@ impl Gui {
         }
         if let Some(k) = key_line {
             let lw = self.text(x + 6, ty, if keys.contains(' ') { "KEYS " } else { "KEY " }, DIM, 1);
-            self.text(x + 6 + lw, ty, &k[k.find(' ').map_or(0, |i| i + 1)..], ACCENT, 1);
+            self.text(x + 6 + lw, ty, &k[k.find(' ').map_or(0, |i| i + 1)..], self.accent, 1);
         }
     }
 
@@ -1562,7 +1627,7 @@ impl Gui {
         let (x, y) = ((w - bw) / 2, ((h - bh) / 2).max(2));
         self.rect(x, y, bw, bh, EDGE);
         self.rect(x + 1, y + 1, bw - 2, bh - 2, TIP);
-        self.text(x + 12, y + 10, "KEYS", ACCENT, 1);
+        self.text(x + 12, y + 10, "KEYS", self.accent, 1);
         for (i, (key, what)) in listed.iter().enumerate() {
             let (col, row) = (i / per, i % per);
             let cx = x + 12 + col as i32 * (kw + dw + 24);
@@ -1599,8 +1664,8 @@ impl Gui {
                     bw,
                     bh,
                     name,
-                    if to == o { LIT } else { PLAIN },
-                    real.then_some(ACCENT),
+                    if to == o { self.lit } else { PLAIN },
+                    real.then_some(self.accent),
                     Action::SetOpts(to),
                     None,
                 );
@@ -1623,8 +1688,8 @@ impl Gui {
             y += 10;
             let n = opts.len() as i32;
             for ((name, to, real, help), (bx, bw)) in opts.into_iter().zip(across(x0, x1, n, 2)) {
-                let fill = if to == o { LIT } else { PLAIN };
-                self.button(bx, y, bw, bh, name, fill, real.then_some(ACCENT), Action::SetOpts(to), None);
+                let fill = if to == o { self.lit } else { PLAIN };
+                self.button(bx, y, bw, bh, name, fill, real.then_some(self.accent), Action::SetOpts(to), None);
                 self.tip(Some((bx, y, bx + bw, y + bh)), help, key);
             }
             y += bh + 5;
@@ -1734,7 +1799,7 @@ impl Gui {
         );
         let (ix0, ix1) = (x0 + 8, x1 - 8);
         let y = y0 + 7;
-        let tw = self.text(ix0, y + 3, "EFFECTS", ACCENT, 1);
+        let tw = self.text(ix0, y + 3, "EFFECTS", self.accent, 1);
         let cw = font::width("CLOSE", 1) + 8;
         let aw = font::width("ALL 100%", 1) + 8;
         let say = "100% IS AS THE GENRE HAS IT";
@@ -1744,7 +1809,7 @@ impl Gui {
         self.button(ix1 - cw, y, cw, 13, "CLOSE", PLAIN, None, Action::EffectsPanel, None);
         self.tip(Some((ix1 - cw, y, ix1, y + 13)), "Put the effects away (they stay as they are).", "A ESC");
         let rx = ix1 - cw - 4 - aw;
-        let fill = if st.effects == music::Effects::default() { PLAIN } else { LIT };
+        let fill = if st.effects == music::Effects::default() { PLAIN } else { self.lit };
         self.button(rx, y, aw, 13, "ALL 100%", fill, None, Action::ResetEffects, None);
         self.tip(Some((rx, y, rx + aw, y + 13)), "Every effect back to 100%: as the genre has it.", "");
         let y = y + 13 + 8;
@@ -1778,7 +1843,7 @@ impl Gui {
         let ids = st.favorites.ids();
         let (ix0, ix1) = (x0 + 8, x1 - 8);
         let mut y = y0 + 7;
-        let tw = self.text(ix0, y + 3, "FAVORITES", ACCENT, 1);
+        let tw = self.text(ix0, y + 3, "FAVORITES", self.accent, 1);
         self.text(ix0 + tw + 8, y + 3, &ids.len().to_string(), DIM, 1);
         let cw = font::width("CLOSE", 1) + 8;
         self.button(ix1 - cw, y, cw, bh, "CLOSE", PLAIN, None, Action::FavoritesPanel, None);
@@ -1840,7 +1905,7 @@ impl Gui {
             let text = id.to_string();
             let lit = playing.as_ref() == Some(&text);
             let rw = ix1 - ix0 - xw - 2;
-            self.button(ix0, ry, rw, bh, "", if lit { LIT } else { PLAIN }, None, Action::Go(*id), None);
+            self.button(ix0, ry, rw, bh, "", if lit { self.lit } else { PLAIN }, None, Action::Go(*id), None);
             // (an id too long for the row: on two lines where the row is
             // tall enough for them, else its start, and that there is more)
             let shown = text.to_uppercase();
@@ -1895,7 +1960,7 @@ impl Gui {
             self.rect(tx, mid - 1 - tall, 1, 2 * tall + 3, EDGE);
         }
         let hx = self.knob_x(k, v);
-        self.rect(sx0, mid - 1, hx - sx0, 3, ACCENT);
+        self.rect(sx0, mid - 1, hx - sx0, 3, self.accent);
         let over = self.knob_drag.is_some_and(|d| d.0 == k) || self.mouse.is_some_and(|m| inside(self.knob[k], m));
         self.rect(hx - 2, y + 1, 5, h - 2, if over { PEAK } else { TEXT });
         let color = if v == 0 {
@@ -1903,7 +1968,7 @@ impl Gui {
         } else if k > 0 && v != 100 {
             TEXT
         } else {
-            ACCENT
+            self.accent
         };
         self.text(x1 - font::width(&shown, 1), y + (h - 7) / 2, &shown, color, 1);
     }
@@ -1920,7 +1985,7 @@ impl Gui {
         }
         if st.length > 0.0 {
             let hx = self.slider_x(st.length);
-            self.rect(x0, mid - 1, hx - x0, 3, ACCENT);
+            self.rect(x0, mid - 1, hx - x0, 3, self.accent);
             let over = self.drag.is_some() || self.mouse.is_some_and(|m| inside(self.slider, m));
             self.rect(hx - 2, y + 1, 5, h - 2, if over { PEAK } else { TEXT });
         } else if now.planned > 0.0 {
@@ -1942,17 +2007,39 @@ impl Gui {
         let slot = (x1 - x0) as f32 / n as f32;
         let bw = (slot.round() as i32 - 2).max(1);
         let segs = ((y1 - y0) / 4).max(1);
+        self.punch(n as usize);
+        let off = mix(LED_OFF, self.accent, 0.04);
+        // (each height's colour, once for all the bars)
+        let leds: Vec<u32> = (0..segs).map(|s| led(s as f32 / segs as f32, self.accent, self.hot)).collect();
         for b in 0..n {
             let bx = x0 + (b as f32 * slot).round() as i32;
-            let lit = (self.spec.bars[b as usize] * segs as f32).round() as i32;
+            let high = self.spec.bars[b as usize] * segs as f32;
             let peak = (self.spec.peaks[b as usize] * segs as f32).round() as i32;
             for s in 0..segs {
-                let c = if s < lit { led(s as f32 / segs as f32) } else { LED_OFF };
+                // above the bar, what was: the strip, fading as it rises
+                let t = s as f32 / segs as f32;
+                let was = self.strip.get(s as usize).map_or(0.0, |r| r[b as usize]);
+                let under = if was > 0.0 { mix(off, self.accent, (0.25 + was * 0.75) * (1.0 - 0.8 * t)) } else { off };
+                // (the bar's top LED lit by as much as the bar is into it)
+                let lit = (high - s as f32).clamp(0.0, 1.0);
+                let c = match lit {
+                    1.0 => leds[s as usize],
+                    0.0 => under,
+                    k => mix(under, leds[s as usize], k),
+                };
                 self.rect(bx, y1 - (s + 1) * 4 + 1, bw, 3, c);
             }
             if peak > 0 {
                 self.rect(bx, y1 - peak * 4 + 1, bw, 2, PEAK);
             }
+        }
+        if self.waiting {
+            let say = self.how_to_start();
+            let big = if font::width(say, 2) + 16 <= x1 - x0 && y1 - y0 >= 30 { 2 } else { 1 };
+            let (sw, sh) = (font::width(say, big), 7 * big);
+            let (sx, sy) = ((x0 + x1 - sw) / 2, (y0 + y1 - sh) / 2);
+            self.rect(sx - 8, sy - 6, sw + 16, sh + 12, PANEL);
+            self.text(sx, sy, say, self.accent, big);
         }
         let marks: &[(f32, &str)] = if scale { &FREQS } else { &[] };
         for &(f, label) in marks {
@@ -1960,6 +2047,32 @@ impl Gui {
             self.text(x - font::width(label, 1) / 2, y1 + 3, label, FAINT, 1);
         }
     }
+}
+
+/// The transport: each button's icon, name, what it does, its help and key
+/// (`long`: with room for the names in full).
+fn transport(stopped: bool, long: bool) -> [(Icon, &'static str, Action, &'static str, &'static str); 3] {
+    [
+        (
+            Icon::Back,
+            "BACK",
+            Action::Back,
+            "Back to this song's start; in its first 3 seconds, to the song before.",
+            "B",
+        ),
+        if stopped {
+            (Icon::Start, "START", Action::Play, "Play on from where it stopped.", "S")
+        } else {
+            (Icon::Stop, "STOP", Action::Play, "Stop the music, holding it where it is.", "S")
+        },
+        (
+            Icon::Next,
+            if long { "NEXT SONG" } else { "NEXT" },
+            Action::Skip,
+            "On to the next song: a new one, or after going back, the one you came from.",
+            "SPACE",
+        ),
+    ]
 }
 
 /// The equalizer's scale.
@@ -1975,6 +2088,67 @@ const FREQS: [(f32, &str); 8] = [
 ];
 
 impl Gui {
+    /// A row of the strip punched, when one is due: the bars standing out
+    /// from those beside them (the notes, more or less). It stands still
+    /// once the bars are down.
+    fn punch(&mut self, n: usize) {
+        if self.punched.is_some_and(|t| t.elapsed() < PUNCH) {
+            return;
+        }
+        self.punched = Some(Instant::now());
+        let bars = &self.spec.bars;
+        if self.strip.front().is_some_and(|r| r.len() != n) {
+            self.strip.clear();
+        }
+        if bars.iter().all(|&b| b < 0.02) {
+            return;
+        }
+        let row = (0..n)
+            .map(|b| {
+                let (l, r) = (bars[b.saturating_sub(1)], bars[(b + 1).min(n - 1)]);
+                let beside = bars[b.saturating_sub(2)..(b + 3).min(n)].iter().sum::<f32>() / 5.0;
+                let out = bars[b] >= l && bars[b] >= r && bars[b] > beside + 0.07 && bars[b] > 0.25;
+                if out { bars[b] } else { 0.0 }
+            })
+            .collect();
+        self.strip.push_front(row);
+        self.strip.truncate(STRIP);
+    }
+
+    /// The song's bar in `r`, `thick` high, lit up to its handle at `at` seconds.
+    fn song_bar(&mut self, at: f64, (x0, y0, x1, y1): Rect, thick: i32) {
+        let y = y0 + (y1 - y0 - thick) / 2;
+        let hx = x0 + (at / self.span * (x1 - x0 - 1) as f64).round() as i32;
+        let held = self.scrub.is_some();
+        let over = held || self.mouse.is_some_and(|m| inside(self.bar, m));
+        let c = if held { AMBER } else { self.accent };
+        self.rect(x0, y, x1 - x0, thick, PLAIN.0);
+        self.rect(x0, y, hx - x0, thick, mix(c, BG, 0.25));
+        self.rect(x0, y, hx - x0, 1, c);
+        let (hw, inset) = (if thick > 5 || over { 5 } else { 3 }, if over { 1 } else { 2 });
+        self.rect(hx - hw / 2, y0 + inset, hw, y1 - y0 - 2 * inset, if over { PEAK } else { TEXT });
+    }
+
+    /// A button of the transport's: its icon before its name.
+    #[allow(clippy::too_many_arguments)]
+    fn icon_button(&mut self, x: i32, y: i32, w: i32, h: i32, icon: Icon, label: &str, a: Action) {
+        let down = self.down((x, y, x + w, y + h));
+        self.button(x, y, w, h, "", PLAIN, None, a, None);
+        let ix = x + (w - 11 - font::width(label, 1)) / 2;
+        let ty = y + (h - 7) / 2 + down as i32;
+        for (row, bits) in look::icon(icon).into_iter().enumerate() {
+            for col in (0..7).filter(|c| bits & (0x40 >> c) != 0) {
+                self.rect(ix + col, ty + row as i32, 1, 1, self.accent);
+            }
+        }
+        self.text(ix + 11, ty, label, TEXT, 1);
+    }
+
+    /// Whether the button in `r` is down: a finger on it, or just clicked.
+    fn down(&self, r: Rect) -> bool {
+        self.press.is_some_and(|p| p.0 == r) || self.clicked.is_some_and(|(c, t)| c == r && t.elapsed() < CLICKED)
+    }
+
     /// A button: `fill` (and its colour under the mouse), its label, a
     /// `mark` underlining it.
     #[allow(clippy::too_many_arguments)]
@@ -1991,7 +2165,16 @@ impl Gui {
         right: Option<Action>,
     ) {
         let over = self.mouse.is_some_and(|(mx, my)| mx >= x && mx < x + w && my >= y && my < y + h);
-        self.rect(x, y, w, h, if over { fill.1 } else { fill.0 });
+        let down = self.down((x, y, x + w, y + h));
+        let face = if down || over { fill.1 } else { fill.0 };
+        // (a key: its corners off, lit along the top and dark along the
+        // foot; down, the other way about and its name a pixel lower)
+        let (top, foot) = (mix(face, 0xFFFFFF, 0.14), mix(face, 0, 0.32));
+        let (top, foot) = if down { (foot, face) } else { (top, foot) };
+        self.rect(x, y + 1, w, h - 2, face);
+        self.rect(x + 1, y, w - 2, 1, top);
+        self.rect(x + 1, y + h - 1, w - 2, 1, foot);
+        let y = y + down as i32;
         match halves(label).filter(|_| font::width(label, 1) > w - 2 && h >= 19) {
             Some((a, b)) => {
                 let ty = y + (h - 16) / 2;
@@ -2003,6 +2186,7 @@ impl Gui {
                 self.text(x + (w - tw) / 2, y + (h - 7) / 2, label, TEXT, 1);
             }
         }
+        let y = y - down as i32;
         if let Some(c) = mark {
             self.rect(x + 2, y + h - 2, w - 4, 2, c);
         }
@@ -2074,31 +2258,36 @@ fn lines_of(s: &str, cols: usize) -> Vec<String> {
     lines
 }
 
-/// The settings' row's width on one line: its groups' labels and buttons
-/// (as `made` draws them).
-fn made_width() -> i32 {
+/// The settings' lines in `width` (as `made` draws them), and where the last
+/// of them ends.
+fn made_lines(width: i32) -> (i32, i32) {
     const MADE: [(&str, &[&str]); 4] = [
         ("VARIETY", &["LESS", "MORE"]),
         ("TUNING", &["AS WRITTEN", "OPTIMISED"]),
         ("TUNES", &["RULES", "NETWORK"]),
         ("INSTRUMENTS", &["SYNTH", "RECORDED", "NETWORK"]),
     ];
-    MADE.iter()
-        .map(|(l, bs)| font::width(l, 1) + 6 + bs.iter().map(|b| font::width(b, 1) + 10).sum::<i32>() + 14)
-        .sum::<i32>()
-        - 14
+    let (mut lines, mut x) = (1, 0);
+    for (l, bs) in MADE {
+        let gw = font::width(l, 1) + 6 + bs.iter().map(|b| font::width(b, 1) + 10).sum::<i32>();
+        if x > 0 && x + gw > width {
+            (lines, x) = (lines + 1, 0);
+        }
+        x += gw + 14;
+    }
+    (lines, x - 14)
 }
 
-/// An LED's colour at height `t` (0 bottom, 1 top): teal, then amber, then red.
-fn led(t: f32) -> u32 {
-    let mix = |a: u32, b: u32, k: f32| {
-        let ch = |s: u32| ((a >> s & 0xFF) as f32 * (1.0 - k) + (b >> s & 0xFF) as f32 * k) as u32;
-        ch(16) << 16 | ch(8) << 8 | ch(0)
-    };
+/// The least the songs' length takes on a line: its name, AUTO, a slider
+/// and the field.
+const LENGTH_W: i32 = 200;
+
+/// An LED's colour at height `t` (0 bottom, 1 top): the genre's colour,
+/// darker at the foot, then its other one.
+fn led(t: f32, accent: u32, hot: u32) -> u32 {
     match t {
-        t if t < 0.55 => mix(0x1E9E92, 0x5FD3C6, t / 0.55),
-        t if t < 0.8 => mix(0x5FD3C6, 0xF2B544, (t - 0.55) / 0.25),
-        t => mix(0xF2B544, 0xEF4F5F, ((t - 0.8) / 0.2).min(1.0)),
+        t if t < 0.5 => mix(mix(accent, BG, 0.35), accent, t / 0.5),
+        t => mix(accent, hot, (t - 0.5) / 0.35),
     }
 }
 

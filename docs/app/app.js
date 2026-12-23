@@ -279,7 +279,8 @@ function step() {
   const p = ui.mb_ui_frame(u);
   const asks = JSON.parse(readText(p, ui.mb_ui_text_len(u)));
   const [w, h] = [ui.mb_ui_width(), ui.mb_ui_height()];
-  if (w && h) {
+  // (the same picture as last time: nothing to put on the canvas)
+  if (ui.mb_ui_changed() && w && h) {
     if (canvas.width !== w || canvas.height !== h) Object.assign(canvas, { width: w, height: h });
     const px = new Uint8ClampedArray(ui.memory.buffer, ui.mb_ui_picture(), 4 * w * h);
     g2d.putImageData(new ImageData(px, w, h), 0, 0);

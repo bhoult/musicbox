@@ -16929,14 +16929,14 @@ pub fn gain(volume: u32) -> f32 {
     (volume.min(100) as f32 / 100.0).powi(3)
 }
 
-/// `buf` (interleaved stereo) as 16-bit samples, its gain going from
+/// `buf` (interleaved stereo) with its gain going from
 /// `from` to `to` across it (a change of volume with no click; at the same
 /// gain, each sample times it).
-fn at_gain(buf: &[f32], from: f32, to: f32) -> impl Iterator<Item = i16> + '_ {
+fn at_gain(buf: &[f32], from: f32, to: f32) -> impl Iterator<Item = f32> + '_ {
     let n = (buf.len() / 2).max(1) as f32;
     buf.iter().enumerate().map(move |(i, &x)| {
         let g = if from == to { to } else { from + (to - from) * ((i / 2 + 1) as f32 / n) };
-        to_i16(x * g)
+        x * g
     })
 }
 
@@ -16954,7 +16954,7 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
     // SAFETY: `user` is the Live the Player keeps boxed until the device is
     // closed; SDL hands a buffer of `len` bytes, aligned for its samples
     let (live, out) = unsafe {
-        (&*(user as *const Live), std::slice::from_raw_parts_mut(stream as *mut i16, len.max(0) as usize / 2))
+        (&*(user as *const Live), std::slice::from_raw_parts_mut(stream as *mut f32, len.max(0) as usize / 4))
     };
     let mut g = live.mix.lock().unwrap_or_else(|e| e.into_inner());
     let (mix, buf, was) = &mut *g;
@@ -17059,7 +17059,7 @@ impl Player {
                 c.hand_over(&mut mix);
                 let to = gain(c.volume.load(Ordering::Relaxed));
                 for (o, x) in bytes.chunks_exact_mut(2).zip(at_gain(&f, was, to)) {
-                    o.copy_from_slice(&x.to_le_bytes());
+                    o.copy_from_slice(&to_i16(x).to_le_bytes());
                 }
                 was = to;
                 if pipe.write_all(&bytes).is_err() {
@@ -18615,10 +18615,10 @@ mod tests {
         assert_eq!((gain(100), gain(0), gain(50), gain(150)), (1.0, 0.0, 0.125, 1.0));
         let buf: Vec<f32> = (0..2 * 1000).map(|i| ((i / 2) as f32 * 0.01).sin() * 0.5).collect();
         // at full volume, the samples as they were
-        assert!(at_gain(&buf, 1.0, 1.0).zip(&buf).all(|(a, &x)| a == to_i16(x)));
+        assert!(at_gain(&buf, 1.0, 1.0).zip(&buf).all(|(a, &x)| a == x));
         // a change: from the old gain to the new by the last frame, a step
         // of a thousandth of it a frame (no click)
-        let out: Vec<i16> = at_gain(&buf, 1.0, 0.125).collect();
+        let out: Vec<i16> = at_gain(&buf, 1.0, 0.125).map(to_i16).collect();
         assert_eq!(out[out.len() - 1], to_i16(buf[buf.len() - 1] * 0.125));
         let steps: Vec<f32> =
             out.iter().zip(&buf).filter(|(_, x)| x.abs() > 0.4).map(|(&o, &x)| o as f32 / 32767.0 / x).collect();
