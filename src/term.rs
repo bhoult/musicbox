@@ -7,6 +7,7 @@ use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, channel};
 
+use crate::look;
 use crate::spectrum::Spectrum;
 use crate::tap::{Now, Tap};
 use crate::time::Instant;
@@ -77,6 +78,14 @@ pub struct Term {
     drawn: usize,
     spec: Spectrum,
     last: Option<(String, Instant)>,
+    /// whether the terminal shows any colour asked (COLORTERM says)
+    full: bool,
+}
+
+/// The style that writes in colour `c`, after `extra` (bold, reversed); where
+/// the terminal has not `full` colour, `or`.
+fn shade(full: bool, c: u32, extra: &str, or: &str) -> String {
+    if full { format!("{extra}38;2;{};{};{}", c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF) } else { or.to_string() }
 }
 
 impl Term {
@@ -111,8 +120,9 @@ impl Term {
                 }
             }
         });
+        let full = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
         print!("\x1b[?25l");
-        Some(Term { keys, edit: None, note: None, drawn: 0, spec: Spectrum::new(48000), last: None })
+        Some(Term { keys, edit: None, note: None, drawn: 0, spec: Spectrum::new(48000), last: None, full })
     }
 
     /// The keys pressed since last time, as actions; T, or D or V, and what
@@ -177,16 +187,19 @@ impl Term {
         let cols = cols().saturating_sub(1).max(20);
         let mut lines: Vec<Line> = Vec::new();
 
+        let playing = if now.bpm > 0.0 { now.id } else { st.id() };
+        let (p, d) = music::parts(playing);
+        // (in the genre's colour, as the window is)
+        let full = self.full;
+        let own = shade(full, look::color(p), "", "36");
         let mut l = Line::new(cols);
         if !now.stopped {
-            l.push("♪ ", "36")
+            l.push("♪ ", &own)
         } else {
             l.push("■ ", "33")
         }
         l.push("musicbox  ", "1");
-        let playing = if now.bpm > 0.0 { now.id } else { st.id() };
-        let (p, d) = music::parts(playing);
-        l.push(&music::GENRES[p].to_lowercase(), "1;36");
+        l.push(&music::GENRES[p].to_lowercase(), &shade(full, look::color(p), "1;", "1;36"));
         if let Some(d) = d {
             l.push(" with ", "2");
             l.push(&music::GENRES[d].to_lowercase(), "1;33");
@@ -226,11 +239,10 @@ impl Term {
             _ if st.note.is_some() => l.push(&st.note.as_ref().expect("a note").0, "36"),
             _ if now.bpm > 0.0 => {
                 l.push(&describe_piece(now), "");
-                let mut t = format!(" · {}", clock(now.elapsed));
-                if now.length > 0.0 {
-                    t += &format!(" / {}", clock(now.length));
+                // (its length not known: the time alone, with no bar to be on)
+                if now.length <= 0.0 && now.planned <= 0.0 {
+                    l.push(&format!(" · {}", clock(now.elapsed)), "2");
                 }
-                l.push(&t, "2");
                 if now.stopped {
                     l.push(" · stopped", "1;33");
                 }
@@ -238,6 +250,20 @@ impl Term {
             _ => l.push("starting", "2"),
         }
         lines.push(l);
+
+        // where in the song it is
+        let span = if now.length > 0.0 { now.length } else { now.planned };
+        if now.bpm > 0.0 && span > 0.0 {
+            let mut l = Line::new(cols);
+            let time = format!(" {} / {}", clock(now.elapsed), clock(span));
+            let n = cols.saturating_sub(2 + time.len()).min(72);
+            let at = ((now.elapsed / span).clamp(0.0, 1.0) * n as f64).round() as usize;
+            l.push("  ", "");
+            l.push(&"━".repeat(at), &own);
+            l.push(&"─".repeat(n - at), "2");
+            l.push(&time, "2");
+            lines.push(l);
+        }
 
         // the genres, the primary lit and the drummer marked; a window of
         // them around the primary when the terminal is narrow
@@ -255,14 +281,20 @@ impl Term {
             l.push("‹ ", "2");
         }
         for (g, n) in names.iter().enumerate().skip(first) {
-            let style = if g == st.primary {
-                "1;7;36"
+            // (cut between two, and that there are more)
+            let most = if g + 1 < names.len() { cols.saturating_sub(2) } else { cols };
+            if l.width + n.chars().count() > most {
+                l.push("›", "2");
+                break;
+            }
+            let c = look::color(g);
+            if g == st.primary {
+                l.push(n, &shade(full, c, "1;7;", "1;7;36"));
             } else if Some(g) == st.drums {
-                "1;4;33"
+                l.push(n, "1;4;33");
             } else {
-                "2"
-            };
-            l.push(n, style);
+                l.push(n, &shade(full, look::mix(c, look::BG, 0.4), "", "2"));
+            }
             l.push(" ", "");
         }
         lines.push(l);
@@ -277,14 +309,11 @@ impl Term {
                 for b in 0..n {
                     let h = self.spec.bars[b];
                     let eighths = ((h * 16.0).round() as i32 - row * 8).clamp(0, 8) as usize;
-                    let color = if row == 0 {
-                        "36"
-                    } else if h > 0.85 {
-                        "31"
-                    } else {
-                        "33"
+                    let (c, or) = match row {
+                        0 => (look::color(p), "36"),
+                        _ => (look::hot(p), if h > 0.85 { "31" } else { "33" }),
                     };
-                    l.push(&BLOCKS[eighths].to_string(), color);
+                    l.push(&BLOCKS[eighths].to_string(), &shade(full, c, "", or));
                 }
                 lines.push(l);
             }
@@ -306,7 +335,7 @@ impl Term {
         l.push(if window { "g close window" } else { "g window" }, "2");
         lines.push(l);
         // the effects, three a line: each lit when it is not the genre's own
-        let shade = |v: u32| {
+        let turned = |v: u32| {
             if v == 0 {
                 "1;33"
             } else if v != 100 {
@@ -320,7 +349,7 @@ impl Term {
             for k in row.clone() {
                 let v = st.effects.0[k];
                 l.push(&format!("  {} {} {} ", FX_KEYS[k].0, FX_KEYS[k].1, music::FX_NAMES[k]), "2");
-                l.push(&format!("{v}%"), shade(v));
+                l.push(&format!("{v}%"), turned(v));
             }
             if row.start == 0 {
                 l.push("  (100%: as the genre has it)", "2");
@@ -417,16 +446,21 @@ impl Drop for Term {
     }
 }
 
+/// Back to plain text.
+const RESET: &str = "\x1b[0m";
+
 /// A line of styled text, cut at `max` characters.
 struct Line {
     out: String,
     width: usize,
     max: usize,
+    /// the style last written in (none: plain)
+    last: String,
 }
 
 impl Line {
     fn new(max: usize) -> Line {
-        Line { out: String::new(), width: 0, max }
+        Line { out: String::new(), width: 0, max, last: String::new() }
     }
 
     fn push(&mut self, text: &str, sgr: &str) {
@@ -438,8 +472,16 @@ impl Line {
         self.width += t.chars().count();
         if sgr.is_empty() {
             self.out.push_str(&t);
+        } else if sgr == self.last {
+            // (more in the same style: within it, not in it anew)
+            self.out.truncate(self.out.len() - RESET.len());
+            self.out.push_str(&t);
+            self.out.push_str(RESET);
         } else {
-            self.out.push_str(&format!("\x1b[{sgr}m{t}\x1b[0m"));
+            self.out.push_str(&format!("\x1b[{sgr}m{t}{RESET}"));
+        }
+        if sgr != self.last {
+            self.last = sgr.to_string();
         }
     }
 
@@ -571,6 +613,18 @@ mod tests {
     fn the_clipboard_is_asked_in_base64() {
         assert_eq!(base64(b"ska.2817.0.3"), "c2thLjI4MTcuMC4z");
         assert_eq!((base64(b"a"), base64(b"ab"), base64(b"abc")), ("YQ==".into(), "YWI=".into(), "YWJj".into()));
+    }
+
+    #[test]
+    fn a_style_is_written_once() {
+        let mut l = Line::new(10);
+        l.push("ab", "36");
+        l.push("c", "36");
+        l.push("d", "");
+        l.push("e", "36");
+        l.push("f", "2");
+        assert_eq!(l.out, "\x1b[36mabc\x1b[0md\x1b[36me\x1b[0m\x1b[2mf\x1b[0m");
+        assert_eq!(l.width, 6);
     }
 
     #[test]

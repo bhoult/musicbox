@@ -64,6 +64,12 @@ pub fn color(g: usize) -> u32 {
     COLORS[g].0
 }
 
+/// The colour genre `g`'s equalizer turns to at the top.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn hot(g: usize) -> u32 {
+    COLORS[g].1
+}
+
 /// A chosen button's colour, and under the mouse, made from `c`: as much of
 /// it as the button's white name still reads on.
 pub fn deep(c: u32) -> (u32, u32) {

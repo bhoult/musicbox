@@ -24,6 +24,8 @@ const SHOTS = {
   tip: { ...DESK, id: 'rock.3.0.1.sv', at: 30, mouse: [330, 556] },
   stopped: { ...DESK, id: 'rock.3.0.1.sv', at: 30, stopped: true },
   large: { w: 1920, h: 1080, dpr: 1, id: 'gamelan.4.0.1.sv', at: 36 },
+  favorites: { ...DESK, id: 'ska.2817.0.3.v', at: 20, click: [1064, 73] },
+  loading: { ...DESK, id: 'lo-fi.6.0.1.sv', at: 5, stopped: true, loading: [5, 12] },
   drums: { ...DESK, id: '70s+polka.3.0.1.sv', at: 30, click: [500, 527] },
   fault: { ...DESK, id: 'rock.3.0.1.sv', at: 30, say: ['no song\'s id on the clipboard', 1] },
   note: { ...DESK, id: 'rock.3.0.1.sv', at: 30, say: ['copied rock.3.0.1.sv', 0] },
@@ -146,8 +148,9 @@ if (out === '--time') {
       x.mb_ui_button(0, ...shot.click, 1);
     }
     if (shot.say) withText(x, shot.say[0], (p, n) => x.mb_ui_say(u, shot.say[1], p, n));
+    if (shot.loading) x.mb_ui_loading(u, ...shot.loading);
     if (shot.stopped) x.mb_set_playing(s.w, 0);
-    for (let i = 0; i < (shot.stopped ? 90 : 45); i++) s.step(true);
+    for (let i = 0; i < (shot.stopped ? 180 : 45); i++) s.step(true);
     const [w, h] = [x.mb_ui_width(), x.mb_ui_height()];
     const k = Math.max(1, Math.min(2, Math.round(shot.w / w)));
     writeFileSync(`${out}/${name}.png`, png(new Uint8Array(x.memory.buffer, x.mb_ui_picture(), 4 * w * h), w, h, k));

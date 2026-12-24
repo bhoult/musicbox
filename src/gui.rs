@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use crate::font::{self, ADVANCE};
 use crate::look::{self, BG, Icon, TEXT, mix};
-use crate::sdl::{self, Window};
+use crate::sdl::{self, Pointer, Window};
 use crate::spectrum::{self, Spectrum};
 use crate::tap::{Now, Tap};
 use crate::time::Instant;
@@ -233,11 +233,21 @@ pub struct Gui {
     punched: Option<Instant>,
     /// the music waits to be started (the page's, before its first click)
     pub waiting: bool,
+    /// recordings on their way (the page's): how many are in, of how many
+    pub loading: Option<(u32, u32)>,
+    /// as little movement as there can be (asked of the browser): colours
+    /// change at once and no strip rises
+    pub calm: bool,
 }
 
 /// An option of a choice of how the music is made: its label, the settings
 /// it asks for, whether it changes the music playing, and what it does.
 type Choice = (&'static str, music::Opts, bool, String);
+
+/// Whether button `b` is one of the panel's in `r` (not one under it).
+fn on_top(b: &Button, r: Option<Rect>) -> bool {
+    r.is_some_and(|r| b.x0 > r.0 && b.y0 > r.1 && b.x1 < r.2 && b.y1 < r.3)
+}
 
 fn inside(r: Option<Rect>, (x, y): (i32, i32)) -> bool {
     r.is_some_and(|(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
@@ -350,6 +360,8 @@ impl Gui {
             strip: VecDeque::new(),
             punched: None,
             waiting: false,
+            loading: None,
+            calm: false,
         })
     }
 
@@ -744,7 +756,7 @@ impl Gui {
         self.last = Some(Instant::now());
         // (the genre's playing: the colours change as the music does)
         let playing = if now.bpm > 0.0 { now.id } else { st.id() };
-        (self.accent, self.hot) = self.tint.step(music::parts(playing).0, dt);
+        (self.accent, self.hot) = self.tint.step(music::parts(playing).0, if self.calm { 60.0 } else { dt });
         self.lit = look::deep(self.accent);
         self.px.fill(0xFF00_0000 | BG);
         self.buttons.clear();
@@ -767,6 +779,26 @@ impl Gui {
             self.show_tip();
         }
         self.win.present(&self.px);
+        self.win.point(self.pointer());
+    }
+
+    /// The mouse's pointer for what it is on.
+    fn pointer(&self) -> Pointer {
+        let held = self.drag.is_some() || self.knob_drag.is_some() || self.scrub.is_some();
+        let Some(at) = self.mouse.filter(|_| !self.keys) else { return Pointer::Arrow };
+        let on = |r| inside(r, at);
+        let panel = on(self.panel_rect);
+        if held || self.knob_under(at).is_some_and(|k| k > 0 || !panel) || !panel && (on(self.bar) || on(self.slider)) {
+            Pointer::Slide
+        } else if !panel && on(self.field) {
+            Pointer::Text
+        } else if self.buttons.iter().any(|b| on(Some((b.x0, b.y0, b.x1, b.y1))) && (!panel || on_top(b, self.panel_rect)))
+            || !panel && on(self.sid)
+        {
+            Pointer::Hand
+        } else {
+            Pointer::Arrow
+        }
     }
 
     /// "Click", or for a finger "Tap".
@@ -1920,6 +1952,13 @@ impl Gui {
             let lit = playing.as_ref() == Some(&text);
             let rw = ix1 - ix0 - xw - 2;
             self.button(ix0, ry, rw, bh, "", if lit { self.lit } else { PLAIN }, None, Action::Go(*id), None);
+            // (its genre's colour at its left edge, and its drummer's under it)
+            let (p, d) = music::parts(id.music);
+            let half = if d.is_some() { (bh - 2) / 2 } else { bh - 2 };
+            self.rect(ix0, ry + 1, 2, half, look::color(p));
+            if let Some(d) = d {
+                self.rect(ix0, ry + 1 + half, 2, bh - 2 - half, look::color(d));
+            }
             // (an id too long for the row: on two lines where the row is
             // tall enough for them, else its start, and that there is more)
             let shown = text.to_uppercase();
@@ -2047,8 +2086,33 @@ impl Gui {
                 self.rect(bx, y1 - peak * 4 + 1, bw, 2, PEAK);
             }
         }
-        if self.waiting {
-            let say = self.how_to_start();
+        // recordings on their way: how far along, across the top; and while
+        // nothing plays, across the whole of it
+        let still = self.spec.bars.iter().all(|&b| b < 0.02);
+        if let Some((done, of)) = self.loading.filter(|l| l.1 > 0) {
+            let to = x0 + (x1 - x0) * done.min(of) as i32 / of as i32;
+            if still {
+                for b in 0..n {
+                    let bx = x0 + (b as f32 * slot).round() as i32;
+                    if bx + bw <= to {
+                        for s in 0..segs {
+                            let c = mix(off, leds[s as usize], 0.45);
+                            self.rect(bx, y1 - (s + 1) * 4 + 1, bw, 3, c);
+                        }
+                    }
+                }
+            }
+            self.rect(x0, y0 - 3, x1 - x0, 1, EDGE);
+            self.rect(x0, y0 - 3, to - x0, 1, self.accent);
+        }
+        let say = if self.waiting {
+            Some(self.how_to_start())
+        } else if still && self.loading.is_some() {
+            Some("LOADING RECORDINGS")
+        } else {
+            None
+        };
+        if let Some(say) = say {
             let big = if font::width(say, 2) + 16 <= x1 - x0 && y1 - y0 >= 30 { 2 } else { 1 };
             let (sw, sh) = (font::width(say, big), 7 * big);
             let (sx, sy) = ((x0 + x1 - sw) / 2, (y0 + y1 - sh) / 2);
@@ -2106,7 +2170,7 @@ impl Gui {
     /// from those beside them (the notes, more or less). It stands still
     /// once the bars are down.
     fn punch(&mut self, n: usize) {
-        if self.punched.is_some_and(|t| t.elapsed() < PUNCH) {
+        if self.calm || self.punched.is_some_and(|t| t.elapsed() < PUNCH) {
             return;
         }
         self.punched = Some(Instant::now());

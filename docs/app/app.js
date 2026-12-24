@@ -145,6 +145,11 @@ function device() {
 }
 coarse.addEventListener?.('change', device);
 
+// as little movement as there can be, where that is asked for
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const calm = () => u && ui.mb_ui_calm(u, still.matches ? 1 : 0);
+still.addEventListener?.('change', calm);
+
 // a phone, a tablet, or a computer short of memory holds the recordings'
 // lighter copy (a genre's full ones come to half a gigabyte and more);
 // ?lite asks for it anywhere, ?full for the full ones on a phone
@@ -260,6 +265,7 @@ window.visualViewport?.addEventListener('resize', resize);
 // ---- each frame: the sound to the equalizer, the window acted on and
 // drawn, what it asks done
 
+const POINTERS = ['default', 'pointer', 'text', 'ew-resize'];
 const tapped = new Float32Array(TAP);
 
 function frame() {
@@ -279,13 +285,19 @@ function step() {
   const p = ui.mb_ui_frame(u);
   const asks = JSON.parse(readText(p, ui.mb_ui_text_len(u)));
   const [w, h] = [ui.mb_ui_width(), ui.mb_ui_height()];
-  // (the same picture as last time: nothing to put on the canvas; a module
-  // from before it could say so: always)
-  if ((ui.mb_ui_changed?.() ?? 1) && w && h) {
-    if (canvas.width !== w || canvas.height !== h) Object.assign(canvas, { width: w, height: h });
+  // the rows changed since last time (none: nothing to put on the canvas)
+  const rows = ui.mb_ui_changed();
+  let [from, many] = [rows & 0xffff, rows >>> 16];
+  if (many && w && h) {
+    if (canvas.width !== w || canvas.height !== h) {
+      Object.assign(canvas, { width: w, height: h });
+      [from, many] = [0, h];
+    }
     const px = new Uint8ClampedArray(ui.memory.buffer, ui.mb_ui_picture(), 4 * w * h);
-    g2d.putImageData(new ImageData(px, w, h), 0, 0);
+    g2d.putImageData(new ImageData(px, w, h), 0, 0, 0, from, w, many);
   }
+  const pointer = POINTERS[ui.mb_ui_pointer()];
+  if (canvas.style.cursor !== pointer) canvas.style.cursor = pointer;
   for (const a of asks) perform(a);
 }
 
@@ -560,7 +572,17 @@ async function fetchRecordings(primary, drums) {
   const mb = todo.map((g) => rec.index.groups[g][LITE ? 'lite_bytes' : 'bytes'] ?? 0).reduce((a, b) => a + b, 0) / 1e6;
   const of = `${todo.length} groups${mb ? `, ${mb.toFixed(1)} MB` : ''}`;
   say(`loading recordings: 0 of ${of}`);
-  await sendGroups(todo, worker, (n) => say(`loading recordings: ${n} of ${of}`));
+  // (and in the window, how far along it is)
+  const loading = (n, all) => ui.mb_ui_loading(u, n, all);
+  loading(0, todo.length);
+  try {
+    await sendGroups(todo, worker, (n) => {
+      loading(n, todo.length);
+      say(`loading recordings: ${n} of ${of}`);
+    });
+  } finally {
+    loading(0, 0);
+  }
   todo.forEach((g) => rec.have.add(g));
   say('recordings loaded');
 }
@@ -674,6 +696,7 @@ async function open() {
   Object.assign(cur, { primary, drums: null, opts: (VOICES.indexOf('recorded') << 2) | 16 });
   u = withText(savedFavorites(), (p, n) => x.mb_ui_new(primary, -1, seed >>> 0, 0, cur.opts, 0, savedVolume(), lo, hi, p, n));
   device();
+  calm();
   resize();
   // the networks there are to fetch (the window underlines NETWORK where
   // one plays): the instruments, and celtic's tunes

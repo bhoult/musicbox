@@ -70,6 +70,23 @@ impl Fft {
     }
 }
 
+/// The spectrum's power (|X|^2, bins 0 to N/2 - 1) of a real signal of N
+/// frames, its even ones in `re` and its odd ones in `im`: one transform of
+/// N/2, then the two halves told apart. `cos` and `sin`: e^-2πi k/N.
+fn powers(fft: &Fft, re: &mut [f32], im: &mut [f32], cos: &[f32], sin: &[f32], out: &mut [f32]) {
+    fft.run(re, im);
+    let h = re.len();
+    for k in 0..h {
+        let j = (h - k) % h;
+        // the even frames' transform, and the odd ones'
+        let (er, ei) = (0.5 * (re[k] + re[j]), 0.5 * (im[k] - im[j]));
+        let (or, oi) = (0.5 * (im[k] + im[j]), 0.5 * (re[j] - re[k]));
+        let xr = er + or * cos[k] - oi * sin[k];
+        let xi = ei + or * sin[k] + oi * cos[k];
+        out[k] = xr * xr + xi * xi;
+    }
+}
+
 /// Where `f` (Hz) falls across the bars, 0 (left) to 1 (right).
 pub fn position(f: f32) -> f32 {
     (f / LO).ln() / (HI / LO).ln()
@@ -81,6 +98,10 @@ pub struct Spectrum {
     rate: f32,
     re: Vec<f32>,
     im: Vec<f32>,
+    /// e^-2πi k/N, and the powers of the frame last read
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    power: Vec<f32>,
     /// |X|^2 to a sine's mean square (0 dB: a full-scale sine)
     scale: f32,
     /// each bar's height (0..1), its peak marker, and how long the marker has held
@@ -100,11 +121,14 @@ impl Spectrum {
             (0..N).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / N as f32).cos()).collect();
         let wsum: f32 = window.iter().sum();
         Spectrum {
-            fft: Fft::new(N),
+            fft: Fft::new(N / 2),
             window,
             rate: rate as f32,
-            re: vec![0.0; N],
-            im: vec![0.0; N],
+            re: vec![0.0; N / 2],
+            im: vec![0.0; N / 2],
+            cos: (0..N / 2).map(|k| (-2.0 * std::f64::consts::PI * k as f64 / N as f64).cos() as f32).collect(),
+            sin: (0..N / 2).map(|k| (-2.0 * std::f64::consts::PI * k as f64 / N as f64).sin() as f32).collect(),
+            power: vec![0.0; N / 2],
             // a sine of amplitude A peaks at A * wsum / 2 in its bin; its mean square is A^2 / 2
             scale: 2.0 / (wsum * wsum),
             bars: Vec::new(),
@@ -144,12 +168,12 @@ impl Spectrum {
                 })
                 .collect();
         }
-        for i in 0..N {
-            self.re[i] = x.get(i).copied().unwrap_or(0.0) * self.window[i];
-            self.im[i] = 0.0;
+        for i in 0..N / 2 {
+            let at = |k: usize| x.get(k).copied().unwrap_or(0.0) * self.window[k];
+            (self.re[i], self.im[i]) = (at(2 * i), at(2 * i + 1));
         }
-        self.fft.run(&mut self.re, &mut self.im);
-        let power = |k: usize| self.re[k] * self.re[k] + self.im[k] * self.im[k];
+        powers(&self.fft, &mut self.re, &mut self.im, &self.cos, &self.sin, &mut self.power);
+        let power = |k: usize| self.power[k.min(N / 2 - 1)];
         for b in 0..n {
             let (k0, k1, c, tilt) = self.bands[b];
             // the band's loudest bin; a band narrower than a bin reads the
@@ -179,6 +203,33 @@ impl Spectrum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Half the size gives the same powers as the transform written out.
+    #[test]
+    fn a_real_signals_powers_are_its_transforms() {
+        let s = Spectrum::new(48000);
+        let mut r = 12345u32;
+        let x: Vec<f32> = (0..N)
+            .map(|_| {
+                r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+                r as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect();
+        let mut re: Vec<f32> = x.iter().step_by(2).copied().collect();
+        let mut im: Vec<f32> = x.iter().skip(1).step_by(2).copied().collect();
+        let mut got = vec![0.0; N / 2];
+        powers(&s.fft, &mut re, &mut im, &s.cos, &s.sin, &mut got);
+        for k in [0, 1, 2, 37, 1023, 1024, 1025, 2000, N / 2 - 1] {
+            let (mut a, mut b) = (0.0f64, 0.0f64);
+            for (i, &v) in x.iter().enumerate() {
+                let t = -2.0 * std::f64::consts::PI * (k * i % N) as f64 / N as f64;
+                a += v as f64 * t.cos();
+                b += v as f64 * t.sin();
+            }
+            let want = a * a + b * b;
+            assert!((got[k] as f64 - want).abs() <= 1e-3 * want.max(1.0), "bin {k}: {} for {want}", got[k]);
+        }
+    }
 
     /// A sine lights the bar holding its frequency, and no bar far from it.
     #[test]

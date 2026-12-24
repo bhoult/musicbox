@@ -988,10 +988,37 @@ pub extern "C" fn mb_ui_picture() -> *const u8 {
     sdl::page::shown(|px, _, _| px.as_ptr())
 }
 
-/// Whether the picture has changed (1) since this was last asked.
+/// The rows of the picture changed since this was last asked: the first in
+/// the low 16 bits, how many in the high ones (0: none).
 #[unsafe(no_mangle)]
 pub extern "C" fn mb_ui_changed() -> u32 {
-    sdl::page::changed() as u32
+    let (from, to) = sdl::page::changed();
+    from | (to - from) << 16
+}
+
+/// The mouse's pointer over the window: an arrow (0), a hand (1), a bar for
+/// text (2), or what slides (3).
+#[unsafe(no_mangle)]
+pub extern "C" fn mb_ui_pointer() -> u32 {
+    sdl::page::pointer() as u32
+}
+
+/// Recordings on their way: `done` of `of` in (`of` 0: none are).
+///
+/// # Safety
+/// `u` is a handle from `mb_ui_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mb_ui_loading(u: *mut Ui, done: u32, of: u32) {
+    unsafe { ui(u) }.gui.loading = (of > 0).then_some((done, of));
+}
+
+/// As little movement as there can be (1), as the browser was asked for.
+///
+/// # Safety
+/// `u` is a handle from `mb_ui_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mb_ui_calm(u: *mut Ui, on: u32) {
+    unsafe { ui(u) }.gui.calm = on != 0;
 }
 
 #[unsafe(no_mangle)]

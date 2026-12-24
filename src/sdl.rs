@@ -176,6 +176,21 @@ unsafe extern "C" {
     fn SDL_SetClipboardText(text: *const c_char) -> c_int;
     fn SDL_GetClipboardText() -> *mut c_char;
     fn SDL_free(p: *mut c_void);
+    fn SDL_CreateSystemCursor(id: c_int) -> *mut c_void;
+    fn SDL_SetCursor(cursor: *mut c_void);
+    fn SDL_FreeCursor(cursor: *mut c_void);
+    #[cfg(test)]
+    fn SDL_PushEvent(ev: *mut Event) -> c_int;
+}
+
+/// The mouse's pointer: an arrow; a hand over what a click does something
+/// to; a bar over text to type in; what slides, from side to side.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pointer {
+    Arrow,
+    Hand,
+    Text,
+    Slide,
 }
 
 /// SDL's audio callback: fill `len` bytes at `stream`.
@@ -291,6 +306,8 @@ pub struct Window {
     /// see it on (not minimised, nor hidden)
     shown: std::cell::RefCell<Vec<u32>>,
     visible: std::cell::Cell<bool>,
+    /// the pointer shown, and SDL's cursor for it
+    pointer: std::cell::Cell<(Pointer, *mut c_void)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -343,6 +360,7 @@ impl Window {
                 compact: touch,
                 shown: Default::default(),
                 visible: std::cell::Cell::new(true),
+                pointer: std::cell::Cell::new((Pointer::Arrow, std::ptr::null_mut())),
             };
             w.fit()?;
             Ok(w)
@@ -399,6 +417,31 @@ impl Window {
 
     pub fn visible(&self) -> bool {
         self.visible.get()
+    }
+
+    /// The mouse's pointer over the window, as `p`.
+    pub fn point(&self, p: Pointer) {
+        let (was, old) = self.pointer.get();
+        if was == p {
+            return;
+        }
+        // (SDL_SYSTEM_CURSOR_ARROW, _HAND, _IBEAM, _SIZEWE)
+        let id = match p {
+            Pointer::Arrow => 0,
+            Pointer::Hand => 11,
+            Pointer::Text => 1,
+            Pointer::Slide => 7,
+        };
+        unsafe {
+            let new = SDL_CreateSystemCursor(id);
+            if !new.is_null() {
+                SDL_SetCursor(new);
+                if !old.is_null() {
+                    SDL_FreeCursor(old);
+                }
+            }
+            self.pointer.set((p, if new.is_null() { old } else { new }));
+        }
     }
 
     pub fn can_fullscreen(&self) -> bool {
@@ -495,6 +538,10 @@ impl Drop for Window {
             if !self.tex.is_null() {
                 SDL_DestroyTexture(self.tex);
             }
+            let (_, cursor) = self.pointer.get();
+            if !cursor.is_null() {
+                SDL_FreeCursor(cursor);
+            }
             SDL_DestroyRenderer(self.ren);
             SDL_DestroyWindow(self.win);
             SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
@@ -533,9 +580,11 @@ pub mod page {
         static ASKS: RefCell<Vec<Ask>> = const { RefCell::new(Vec::new()) };
         /// the picture as last shown (RGBA, as the canvas takes it), and its size
         static SHOWN: RefCell<(Vec<u8>, u32, u32)> = const { RefCell::new((Vec::new(), 0, 0)) };
-        /// the same as the window drew it, and whether it has changed since
-        /// the page last asked
-        static DRAWN: RefCell<(Vec<u32>, bool)> = const { RefCell::new((Vec::new(), false)) };
+        /// the same as the window drew it, and the rows changed since the
+        /// page last asked (the first, and the one after the last)
+        static DRAWN: RefCell<(Vec<u32>, u32, u32)> = const { RefCell::new((Vec::new(), 0, 0)) };
+        /// the mouse's pointer
+        static POINTER: Cell<Pointer> = const { Cell::new(Pointer::Arrow) };
     }
 
     fn event(kind: u32, f: impl FnOnce(&mut [u8; 52])) {
@@ -640,9 +689,17 @@ pub mod page {
         })
     }
 
-    /// Whether the picture has changed since this was last asked.
-    pub fn changed() -> bool {
-        DRAWN.with(|d| std::mem::take(&mut d.borrow_mut().1))
+    /// The rows of the picture changed since this was last asked: the first,
+    /// and the one after the last (the same: none).
+    pub fn changed() -> (u32, u32) {
+        DRAWN.with(|d| {
+            let mut d = d.borrow_mut();
+            (std::mem::take(&mut d.1), std::mem::take(&mut d.2))
+        })
+    }
+
+    pub fn pointer() -> Pointer {
+        POINTER.with(|p| p.get())
     }
 
     fn ask(a: Ask) {
@@ -653,6 +710,12 @@ pub mod page {
         w: u32,
         h: u32,
         compact: bool,
+    }
+
+    /// Whether two rows are the same, a word at a time (`==` is a memcmp,
+    /// which WebAssembly has a byte at a time: slower than all the drawing).
+    fn same(a: &[u32], b: &[u32]) -> bool {
+        a.chunks(64).zip(b.chunks(64)).all(|(a, b)| a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0)
     }
 
     impl Window {
@@ -684,30 +747,38 @@ pub mod page {
             true
         }
 
-        /// `px` (0xAARRGGBB) as the canvas takes it (R, G, B, A); the same
-        /// picture again left as it is.
+        pub fn point(&self, p: Pointer) {
+            POINTER.with(|c| c.set(p));
+        }
+
+        /// `px` (0xAARRGGBB) as the canvas takes it (R, G, B, A): the rows
+        /// that are not as they were.
         pub fn present(&self, px: &[u32]) {
-            let same = DRAWN.with(|d| {
-                let mut d = d.borrow_mut();
-                let same = d.0 == px && SHOWN.with(|s| (s.borrow().1, s.borrow().2) == (self.w, self.h));
-                if !same {
-                    d.0.clear();
-                    d.0.extend_from_slice(px);
-                    d.1 = true;
-                }
-                same
-            });
-            if same {
-                return;
-            }
+            let (w, h) = (self.w as usize, self.h as usize);
             SHOWN.with(|s| {
-                let mut s = s.borrow_mut();
-                let n = (self.w * self.h) as usize;
-                s.0.resize(4 * n, 0xFF);
-                for (o, &p) in s.0.chunks_exact_mut(4).zip(px) {
-                    o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
-                }
-                (s.1, s.2) = (self.w, self.h);
+                DRAWN.with(|d| {
+                    let (mut s, mut d) = (s.borrow_mut(), d.borrow_mut());
+                    let all = (s.1, s.2) != (self.w, self.h);
+                    if all {
+                        s.0 = vec![0xFF; 4 * w * h];
+                        (s.1, s.2) = (self.w, self.h);
+                        d.0 = vec![0; w * h];
+                        (d.1, d.2) = (0, 0);
+                    }
+                    for y in 0..h {
+                        let r = y * w..(y + 1) * w;
+                        let (row, was) = (&px[r.clone()], &mut d.0[r.clone()]);
+                        if !all && same(row, was) {
+                            continue;
+                        }
+                        was.copy_from_slice(row);
+                        for (o, &p) in s.0[4 * r.start..4 * r.end].chunks_exact_mut(4).zip(row) {
+                            o.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+                        }
+                        let y = y as u32;
+                        (d.1, d.2) = if d.1 == d.2 { (y, y + 1) } else { (d.1.min(y), d.2.max(y + 1)) };
+                    }
+                })
             });
         }
 
@@ -748,6 +819,50 @@ pub mod page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window minimised or hidden is not drawn, and is again (the picture
+    /// sent whole) once it is back. On SDL's own dummy screen, its events
+    /// as a desktop sends them.
+    #[test]
+    fn a_window_out_of_sight_rests_and_comes_back() {
+        unsafe { SDL_SetHint(c"SDL_VIDEODRIVER".as_ptr(), c"dummy".as_ptr()) };
+        let mut w = Window::open("test", 640, 360, false).expect("a window on the dummy screen");
+        let (pw, ph) = w.size();
+        let px = vec![0xFF10_2030; (pw * ph) as usize];
+        let tell = |w: &Window, what: u8| {
+            while w.poll().is_some() {}
+            let mut e = Event::new();
+            e.kind = SDL_WINDOWEVENT;
+            e.raw[12 - 4] = what;
+            assert!(unsafe { SDL_PushEvent(&mut e) } > 0);
+            while w.poll().is_some() {}
+        };
+        w.present(&px);
+        assert!(w.visible() && !w.shown.borrow().is_empty());
+        for (away, back) in [
+            (SDL_WINDOWEVENT_MINIMIZED, SDL_WINDOWEVENT_RESTORED),
+            (SDL_WINDOWEVENT_HIDDEN, SDL_WINDOWEVENT_SHOWN),
+            (SDL_WINDOWEVENT_MINIMIZED, SDL_WINDOWEVENT_MAXIMIZED),
+            (SDL_WINDOWEVENT_MINIMIZED, SDL_WINDOWEVENT_EXPOSED),
+        ] {
+            tell(&w, away);
+            assert!(!w.visible(), "{away}");
+            tell(&w, back);
+            assert!(w.visible() && w.shown.borrow().is_empty(), "{back}");
+            w.present(&px);
+        }
+        // the whole screen and back: a picture of the size there is
+        w.toggle_fullscreen();
+        while w.poll().is_some() {}
+        let (fw, fh) = w.size();
+        w.present(&vec![0; (fw * fh) as usize]);
+        w.toggle_fullscreen();
+        while w.poll().is_some() {}
+        assert_eq!(w.size(), (pw, ph));
+        for p in [Pointer::Hand, Pointer::Text, Pointer::Slide, Pointer::Arrow] {
+            w.point(p);
+        }
+    }
 
     #[test]
     fn a_desks_picture_is_as_it_was() {
