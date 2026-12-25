@@ -12,6 +12,9 @@ use crate::music::{self, SongId};
 pub struct Favorites {
     path: PathBuf,
     lines: Vec<String>,
+    /// why the file there could not be read: it is never written over then
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    broken: Option<String>,
 }
 
 /// The id a line keeps, if it keeps one.
@@ -31,15 +34,27 @@ impl Favorites {
             },
             PathBuf::from,
         );
-        let lines = std::fs::read_to_string(&path).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default();
-        Favorites { path, lines }
+        let mut f = Favorites { path, lines: Vec::new(), broken: None };
+        f.read();
+        f
+    }
+
+    /// The file read (as it was, where there is none).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read(&mut self) {
+        self.broken = None;
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) => self.lines = s.lines().map(str::to_string).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self.broken = Some(format!("{}: {e}", self.path.display())),
+        }
     }
 
     /// The favorites the page handed in.
     #[cfg(target_arch = "wasm32")]
     pub fn load() -> Favorites {
         let lines = web::KEPT.with(|k| k.borrow().lines().map(str::to_string).collect());
-        Favorites { path: PathBuf::from("this browser"), lines }
+        Favorites { path: PathBuf::from("this browser"), lines, broken: None }
     }
 
     /// The songs kept, oldest first.
@@ -57,10 +72,19 @@ impl Favorites {
     /// is written at once (an error: where, and why).
     pub fn toggle(&mut self, id: &SongId) -> Result<bool, String> {
         let s = id.to_string();
-        let was = self.lines.len();
-        self.lines.retain(|l| id_of(l).is_none_or(|k| k.to_string() != s));
-        let kept = self.lines.len() == was;
-        if kept {
+        let kept = !self.has(id);
+        // (as the file is now: another musicbox, or its owner, may have
+        // written in it since)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.read();
+            if let Some(e) = &self.broken {
+                return Err(e.clone());
+            }
+        }
+        if !kept {
+            self.lines.retain(|l| id_of(l).is_none_or(|k| k.to_string() != s));
+        } else if !self.has(id) {
             self.lines.push(format!("{s}  {}", music::name(id.music).to_lowercase()));
         }
         self.save().map(|_| kept)
@@ -148,7 +172,7 @@ mod tests {
         let path = dir.join("favorites.txt");
         std::fs::create_dir_all(&dir).expect("a directory");
         std::fs::write(&path, "# mine\nska.2817.0.3  the one with the trumpets\n").expect("written");
-        let mut f = Favorites { path: path.clone(), lines: Vec::new() };
+        let mut f = Favorites { path: path.clone(), lines: Vec::new(), broken: None };
         f.lines = std::fs::read_to_string(&path).expect("read").lines().map(str::to_string).collect();
         let (ska, celtic) = (SongId::parse("ska.2817.0.3").expect("id"), SongId::parse("celtic.7.0.1").expect("id"));
         assert!(f.has(&ska) && !f.has(&celtic));
@@ -158,5 +182,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "# mine\nceltic.7.0.1  celtic\n");
         std::fs::remove_file(&path).expect("removed");
         std::fs::remove_dir(&dir).expect("removed");
+    }
+
+    #[test]
+    fn a_file_it_cannot_read_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("musicbox-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join("favorites.txt");
+        let was = b"ska.1.0.1  the caf\xe9 one\n";
+        std::fs::write(&path, was).expect("written");
+        let mut f = Favorites { path: path.clone(), lines: Vec::new(), broken: None };
+        let id = SongId::parse("celtic.2.0.1").expect("an id");
+        assert!(f.toggle(&id).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), was);
+        // one that another musicbox has written in since: both kept
+        std::fs::write(&path, "ska.1.0.1  ska\n").expect("written");
+        assert_eq!(f.toggle(&id), Ok(true));
+        let now = std::fs::read_to_string(&path).expect("read");
+        assert!(now.contains("ska.1.0.1") && now.contains("celtic.2.0.1"), "{now}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

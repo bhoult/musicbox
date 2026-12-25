@@ -415,7 +415,7 @@ pub unsafe extern "C" fn mb_now(w: *mut Web) -> *const u8 {
         concat!(
             "{{\"id\":{},\"name\":\"{}\",\"piece\":{},\"bpm\":{:.2},\"key\":\"{}\",\"mode\":\"{}\",\"meter\":\"{}\",",
             "\"section\":\"{}\",\"bar\":{},\"bars\":{},\"stopped\":{},\"elapsed\":{:.3},\"length\":{:.1},",
-            "\"planned\":{:.1},\"opts\":{},\"sid\":{},\"back\":{},\"fwd\":{}}}"
+            "\"planned\":{:.1},\"plan\":\"{}\",\"opts\":{},\"sid\":{},\"back\":{},\"fwd\":{}}}"
         ),
         n.id,
         music::name(n.id).to_lowercase(),
@@ -431,6 +431,7 @@ pub unsafe extern "C" fn mb_now(w: *mut Web) -> *const u8 {
         n.elapsed,
         n.length,
         n.planned,
+        n.plan.text(),
         n.opts.code(),
         quoted(n.sid),
         quoted(n.back),
@@ -586,6 +587,9 @@ impl Deck for Page {
     fn set_volume(&self, volume: u32) {
         self.ask(format!(r#"{{"do":"volume","volume":{volume}}}"#));
     }
+    fn set_dim(&self, dim: u32) {
+        self.ask(format!(r#"{{"do":"dim","dim":{dim}}}"#));
+    }
     fn set_effects(&self, e: music::Effects) {
         let (lo, hi) = e.halves();
         self.ask(format!(r#"{{"do":"effects","fx":[{lo},{hi}]}}"#));
@@ -674,6 +678,7 @@ fn now_from(json: &str) -> tap::Now {
             "elapsed" => n.elapsed = num(),
             "length" => n.length = num(),
             "planned" => n.planned = num(),
+            "plan" => n.plan = tap::Plan::from_text(val),
             "opts" => n.opts = music::Opts::from_code(num() as u32),
             "sid" => n.sid = id(),
             "back" => n.back = id(),
@@ -729,6 +734,8 @@ pub unsafe extern "C" fn mb_ui_new(
         favorites: favorites::Favorites::load(),
         msg: None,
         note: None,
+        sleep: None,
+        dim: 100,
     };
     let page = Page { asks: RefCell::new(Vec::new()), playing: Cell::new(true) };
     let u = Ui {
@@ -834,9 +841,12 @@ pub unsafe extern "C" fn mb_ui_paste(p: *const u8, n: u32) {
 /// # Safety
 /// `u` is a handle from `mb_ui_new`; `p` and `n` as `mb_alloc` gave and took them.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mb_ui_now(u: *mut Ui, p: *const u8, n: u32) {
+pub unsafe extern "C" fn mb_ui_now(u: *mut Ui, p: *const u8, n: u32) -> u32 {
     let u = unsafe { ui(u) };
     u.now = now_from(&unsafe { text_at(p, n) });
+    // (a page hidden draws no frames, and is to stop the music all the same)
+    tick(&mut u.st, &u.page);
+    !u.page.asks.borrow().is_empty() as u32
 }
 
 /// The sound the speakers play, its last `n` frames (mono) at `p`.
@@ -876,6 +886,17 @@ pub unsafe extern "C" fn mb_ui_started(u: *mut Ui) {
     u.st.msg = None;
 }
 
+/// The music would not begin after all: the next click or key tries again.
+///
+/// # Safety
+/// `u` is a handle from `mb_ui_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mb_ui_unstarted(u: *mut Ui) {
+    let u = unsafe { ui(u) };
+    (u.started, u.now) = (false, tap::Now::default());
+    u.page.playing.set(true);
+}
+
 /// How the music is made after all (`Opts::code`; the recordings would not
 /// load: the synthesiser's), and whether there are recordings.
 ///
@@ -900,6 +921,15 @@ pub unsafe extern "C" fn mb_ui_go(u: *mut Ui, p: *const u8, n: u32) -> u32 {
     match favorites::song_in(&text) {
         Some(id) => {
             go_to(&u.page, &mut u.st, id);
+            u.gui.awaits = Some(id);
+            1
+        }
+        // (a genre's name, or two joined: its music)
+        None if music::find(text.trim()).is_some() => {
+            let (g, d) = music::parts(music::find(text.trim()).unwrap_or(0));
+            for a in [Action::SetGenre(g), Action::SetDrums(d)] {
+                act(a, &u.now, &mut u.st, &u.page);
+            }
             1
         }
         None => {
@@ -961,7 +991,6 @@ pub unsafe extern "C" fn mb_ui_do(u: *mut Ui, what: u32, secs: f64) {
 pub unsafe extern "C" fn mb_ui_frame(u: *mut Ui) -> *const u8 {
     let u = unsafe { ui(u) };
     let Ui { gui, st, now, tap, page, started, .. } = u;
-    gui.waiting = !*started;
     for a in std::mem::take(&mut u.asked).into_iter().chain(gui.events()) {
         match act(a, now, st, page) {
             Some(Action::Copy) => match now.sid {
@@ -970,6 +999,13 @@ pub unsafe extern "C" fn mb_ui_frame(u: *mut Ui) -> *const u8 {
                     gui.copy(&text);
                     st.note = Some((format!("copied {text}"), Instant::now()));
                 }
+                None => st.msg = Some(("the song has not begun".into(), Instant::now())),
+            },
+            Some(Action::Share) => match now.sid {
+                Some(id) => page.ask(format!(
+                    r#"{{"do":"share","id":"{id}","title":{}}}"#,
+                    json_str(&music::name(id.music).to_lowercase())
+                )),
                 None => st.msg = Some(("the song has not begun".into(), Instant::now())),
             },
             // (pasted: Ctrl-V, or the clipboard just read; else the page reads it)
@@ -983,6 +1019,10 @@ pub unsafe extern "C" fn mb_ui_frame(u: *mut Ui) -> *const u8 {
             _ => {}
         }
     }
+    // (after what was asked: the click that begins the music is no more than
+    // that, `Gui::events`)
+    gui.waiting = !*started;
+    tick(st, page);
     if st.note.as_ref().is_some_and(|m| m.1.elapsed() > std::time::Duration::from_secs(8)) {
         st.note = None;
     }

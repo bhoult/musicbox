@@ -25,6 +25,7 @@ const SHOTS = {
   stopped: { ...DESK, id: 'rock.3.0.1.sv', at: 30, stopped: true },
   large: { w: 1920, h: 1080, dpr: 1, id: 'gamelan.4.0.1.sv', at: 36 },
   favorites: { ...DESK, id: 'ska.2817.0.3.v', at: 20, click: [1064, 73] },
+  short: { ...DESK, w: 1366, h: 590, id: 'rock.3.0.1.sv', at: 30 },
   loading: { ...DESK, id: 'lo-fi.6.0.1.sv', at: 5, stopped: true, loading: [5, 12] },
   drums: { ...DESK, id: '70s+polka.3.0.1.sv', at: 30, click: [500, 527] },
   fault: { ...DESK, id: 'rock.3.0.1.sv', at: 30, say: ['no song\'s id on the clipboard', 1] },

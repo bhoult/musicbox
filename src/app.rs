@@ -47,6 +47,10 @@ pub enum Action {
     Copy,
     Paste,
     Keep,
+    /// a link that plays the song in a browser, shared or onto the clipboard
+    Share,
+    /// the music to stop by itself after a while: the next of `SLEEPS`
+    Sleep,
     /// a song no longer among the favorites
     Forget(music::SongId),
     /// the piece playing saved as an MP3
@@ -102,6 +106,10 @@ pub struct State {
     pub favorites: favorites::Favorites,
     /// a message for a few seconds (a window that would not open), and a
     /// word on an export
+    /// the music to stop by itself: after so many minutes, asked when; and
+    /// how loud that leaves it (per cent of its volume)
+    pub sleep: Option<(u32, Instant)>,
+    pub dim: u32,
     pub msg: Option<(String, Instant)>,
     pub note: Option<(String, Instant)>,
 }
@@ -131,6 +139,46 @@ impl State {
             self.drums = None;
         }
         self.id() != before
+    }
+}
+
+/// Where a browser plays a song, its id after it.
+pub const LINK: &str = "https://bhoult.github.io/musicbox/#";
+
+/// The minutes the music can be asked to stop after, and the seconds it
+/// fades over before it does.
+pub const SLEEPS: [u32; 4] = [15, 30, 60, 90];
+const SLEEP_FADE: f64 = 20.0;
+
+impl State {
+    /// The minutes left before it stops by itself, counted up.
+    pub fn sleep_left(&self) -> Option<u32> {
+        self.sleep.map(|(m, since)| (m as u64 * 60).saturating_sub(since.elapsed().as_secs()).div_ceil(60) as u32)
+    }
+}
+
+/// The time gone by: the music faded and stopped when it was asked to. (As
+/// loud as ever again when it next plays, not before: what is still on its
+/// way to the speakers is not to be heard.)
+pub fn tick(st: &mut State, deck: &impl Deck) {
+    let left = st.sleep.map(|(m, since)| m as f64 * 60.0 - since.elapsed().as_secs_f64());
+    let dim = match left {
+        Some(l) if l <= 0.0 => {
+            st.sleep = None;
+            if deck.playing() {
+                deck.set_playing(false);
+                0
+            } else {
+                100
+            }
+        }
+        Some(l) => (100.0 * l / SLEEP_FADE).min(100.0) as u32,
+        None if st.dim == 0 && !deck.playing() => 0,
+        None => 100,
+    };
+    if dim != st.dim {
+        st.dim = dim;
+        deck.set_dim(dim);
     }
 }
 
@@ -230,6 +278,8 @@ pub trait Deck {
     fn set_genre(&self, id: usize);
     fn set_length(&self, secs: f64);
     fn set_volume(&self, volume: u32);
+    /// how much of its volume it plays at (per cent): `tick`'s
+    fn set_dim(&self, dim: u32);
     fn set_effects(&self, e: music::Effects);
     fn set_opts(&self, opts: music::Opts);
     /// the song playing saved as an MP3
@@ -330,6 +380,15 @@ pub fn act(a: Action, now: &Now, st: &mut State, deck: &impl Deck) -> Option<Act
             }
         }
         Action::Export => deck.export(),
+        Action::Sleep => {
+            let next = match st.sleep {
+                None => Some(SLEEPS[0]),
+                Some((m, _)) => SLEEPS.iter().copied().find(|&s| s > m),
+            };
+            st.sleep = next.map(|m| (m, Instant::now()));
+            let say = next.map_or("the music plays on".into(), |m| format!("the music stops in {m} minutes"));
+            st.note = Some((say, Instant::now()));
+        }
         Action::Tuned | Action::NetTunes | Action::Voices | Action::Varied | Action::SetOpts(_) => {
             match a {
                 Action::Tuned => st.opts.tuned = !st.opts.tuned,
@@ -397,6 +456,9 @@ mod tests {
         }
         fn set_length(&self, _: f64) {}
         fn set_volume(&self, _: u32) {}
+        fn set_dim(&self, dim: u32) {
+            self.say(format!("dim {dim}"));
+        }
         fn set_effects(&self, _: music::Effects) {}
         fn set_opts(&self, o: music::Opts) {
             self.say(format!("opts{}", if o.varied { " v" } else { "" }));
@@ -418,6 +480,8 @@ mod tests {
             volume: 100,
             effects: music::Effects::default(),
             favorites: favorites::Favorites::load(),
+            sleep: None,
+            dim: 100,
             msg: None,
             note: None,
         }
@@ -454,5 +518,32 @@ mod tests {
         act(Action::Go(old), &now, &mut st, &deck);
         act(Action::SetOpts(music::Opts { tuned: true, ..st.opts }), &now, &mut st, &deck);
         assert!(st.vary && !st.opts.varied && st.opts.tuned);
+    }
+
+    #[test]
+    fn it_stops_by_itself_when_asked_to() {
+        let (deck, mut st, now) = (Asked::default(), state(), Now::default());
+        for want in [Some(15), Some(30), Some(60), Some(90), None] {
+            act(Action::Sleep, &now, &mut st, &deck);
+            assert_eq!(st.sleep_left(), want);
+        }
+        let ago = |secs: u64| Instant::now().checked_sub(std::time::Duration::from_secs(secs)).expect("a time");
+        tick(&mut st, &deck);
+        assert!(deck.taken().is_empty(), "nothing asked, nothing done");
+        st.sleep = Some((1, ago(50)));
+        tick(&mut st, &deck);
+        assert!((40..=50).contains(&st.dim), "fading: {}", st.dim);
+        // (put off as it fades: as loud as before)
+        st.sleep = None;
+        tick(&mut st, &deck);
+        assert_eq!(st.dim, 100);
+        deck.taken();
+        st.sleep = Some((1, ago(61)));
+        tick(&mut st, &deck);
+        assert_eq!((st.dim, st.sleep), (0, None));
+        assert_eq!(deck.taken(), ["dim 0"]);
+        // (playing again: the test's deck always is)
+        tick(&mut st, &deck);
+        assert_eq!(deck.taken(), ["dim 100"]);
     }
 }

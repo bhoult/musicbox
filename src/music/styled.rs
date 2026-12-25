@@ -788,13 +788,13 @@ impl Song {
                 sy_melody(r, bs, beat, d, lo, hi, st.tune)
             }
         };
-        let ctr_tune = if varied {
-            phrasing::arch_melody(r, bs, beat, (dv * 0.6).min(0.3), lo - 2, hi - 4, TU_LONG)
-        } else {
-            sy_melody(r, bs, beat, (dv * 0.6).min(0.3), lo - 2, hi - 4, TU_LONG)
-        };
-        self.sy.tunes =
-            vec![tune(r, dv, lo, hi), tune(r, dc, lo + 2, hi + 2), tune(r, 0.5 * (dv + dc), lo, hi), ctr_tune];
+        // (the order they are drawn in is the song: with less variety the
+        // counter-melody last, as ever; with more, first)
+        let quiet = (dv * 0.6).min(0.3);
+        let first = varied.then(|| phrasing::arch_melody(r, bs, beat, quiet, lo - 2, hi - 4, TU_LONG));
+        self.sy.tunes = vec![tune(r, dv, lo, hi), tune(r, dc, lo + 2, hi + 2), tune(r, 0.5 * (dv + dc), lo, hi)];
+        let ctr = first.unwrap_or_else(|| sy_melody(r, bs, beat, quiet, lo - 2, hi - 4, TU_LONG));
+        self.sy.tunes.push(ctr);
         self.sy.riff = sy_riff(r, bs, beat);
         self.sy.arp = make_arp(r);
         self.sy.tune_bar = 0;

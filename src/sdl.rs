@@ -71,6 +71,10 @@ const MIN_H: i32 = 300;
 pub const HAND_W: i32 = 208;
 pub const HAND_H: i32 = 360;
 const SIDE_W: i32 = 416;
+/// The least a desk's is where it would else be drawn small: a row of seven
+/// genres, and some equalizer.
+const LOW_W: i32 = 622;
+const LOW_H: i32 = 270;
 const SIDE_H: i32 = 196;
 
 /// The picture for an output `ow` x `oh` pixels, `dpr` of them to one of
@@ -85,7 +89,12 @@ pub fn picture(ow: i32, oh: i32, dpr: f32, touch: bool) -> (u32, u32, u32, bool)
     let (ow, oh) = (ow.max(1), oh.max(1));
     let dpr = if dpr.is_finite() && dpr > 0.1 { dpr } else { 1.0 };
     if !touch && ow as f32 / dpr >= MIN_W as f32 - 0.5 {
-        let scale = (ow / MIN_W).min(oh / MIN_H).max(1);
+        let mut scale = (ow / MIN_W).min(oh / MIN_H).max(1);
+        // (small to read there: a short, wide window, a laptop's browser
+        // among them, does with less height)
+        if (scale as f32) < 1.5 * dpr {
+            scale = scale.max((ow / LOW_W).min(oh / LOW_H));
+        }
         return ((ow / scale) as u32, (oh / scale) as u32, scale as u32, false);
     }
     let most = ((2.0 * dpr + 0.01) as i32).max(1);
@@ -870,6 +879,9 @@ mod tests {
         assert_eq!(picture(1280, 720, 1.0, false), (640, 360, 2, false));
         assert_eq!(picture(2560, 1440, 2.0, false), (640, 360, 4, false));
         assert_eq!(picture(480, 300, 1.0, false), (480, 300, 1, false));
+        // a laptop's browser: twice the size, not as small as it goes
+        assert_eq!(picture(1366, 590, 1.0, false), (683, 295, 2, false));
+        assert_eq!(picture(2560, 1080, 1.0, false), (853, 360, 3, false));
         assert_eq!(picture(1920, 1080, 1.0, false), (640, 360, 3, false));
     }
 

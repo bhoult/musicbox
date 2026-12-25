@@ -16434,6 +16434,9 @@ pub struct SongId {
     pub exact: bool,
 }
 
+/// The highest number a song has in its run (two weeks of them).
+const MOST_SONGS: usize = 10_000;
+
 /// The seed of the `run`th engine of music begun from `seed`.
 fn run_seed(seed: u64, run: u64) -> u64 {
     seed.wrapping_add(run.wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -16453,11 +16456,13 @@ impl SongId {
         let music = canon(find(f.next()?)?);
         let seed = f.next()?.parse().ok()?;
         let run = f.next()?.parse().ok()?;
-        let song = f.next()?.parse().ok().filter(|&n| n >= 1)?;
+        // (a song is made from those before it in its run: one that would take
+        // minutes to get to is no song's anyone has heard)
+        let song = f.next()?.parse().ok().filter(|&n| (1..=MOST_SONGS).contains(&n))?;
         let mut id = SongId { music, seed, run, song, length: 0.0, opts: Opts::default(), exact };
         for x in f {
             if let Some(l) = x.strip_suffix(['s', 'S']).filter(|l| l.starts_with(|c: char| c.is_ascii_digit())) {
-                id.length = l.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)?;
+                id.length = l.parse().ok().filter(|v: &f64| *v > 0.0 && *v <= crate::MAX_LENGTH)?;
                 continue;
             }
             for c in x.chars() {
@@ -17225,6 +17230,9 @@ impl Mix {
             length: self.length,
             planned: s.plan.iter().map(|x| x.bars as f64).sum::<f64>() * s.bar_steps() as f64 * s.step_len()
                 / SR as f64,
+            plan: crate::tap::Plan::of(
+                s.plan.iter().map(|x| (x.kind, x.bars.min(999) as u16, (x.energy * 255.0) as u8)),
+            ),
             opts: self.asked_opts(e.opts),
             sid,
             back: here.and(self.pos.checked_sub(1)).and_then(|k| self.hist.get(k)).map(|h| h.0),
@@ -17236,7 +17244,7 @@ impl Mix {
 /// The tonics, modes and sections by name.
 const KEY_NAMES: [&str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
 const MODE_NAMES: [&str; 7] = ["ionian", "dorian", "phrygian", "lydian", "mixolydian", "aeolian", "harmonic minor"];
-const SECTION_NAMES: [&str; 5] = ["intro", "build", "main", "breakdown", "outro"];
+pub const SECTION_NAMES: [&str; 5] = ["intro", "build", "main", "breakdown", "outro"];
 
 /// Flush-to-zero and denormals-are-zero while it lives (decaying envelopes
 /// and feedback loops otherwise crawl through denormals, many times slower),
@@ -17285,6 +17293,8 @@ pub struct Player {
     ctl: Arc<Controls>,
     /// what became of the last export (taken by `news`)
     news: Arc<Mutex<Option<String>>>,
+    /// the exports under way (each finished before the player is gone)
+    exports: Mutex<Vec<JoinHandle<()>>>,
     stop: Arc<AtomicBool>,
     /// frames made so far (the tests watch it)
     #[cfg_attr(not(test), allow(dead_code))]
@@ -17316,6 +17326,8 @@ struct Controls {
     go: Mutex<Option<Go>>,
     /// how loud it plays (per cent: `gain`)
     volume: AtomicU32,
+    /// how much less than that, as it fades to stop by itself (per cent off)
+    dimmed: AtomicU32,
     /// the listener's effects (`Effects::code`)
     effects: AtomicU64,
 }
@@ -17337,6 +17349,10 @@ impl Controls {
             c.opts.store(id.opts.code(), Ordering::Relaxed);
         }
         Arc::new(c)
+    }
+
+    fn gain(&self) -> f32 {
+        gain(self.volume.load(Ordering::Relaxed)) * (1.0 - self.dimmed.load(Ordering::Relaxed) as f32 / 100.0)
     }
 
     fn apply(&self, mix: &mut Mix) {
@@ -17407,7 +17423,7 @@ unsafe extern "C" fn fill(user: *mut std::ffi::c_void, stream: *mut u8, len: std
     live.ctl.apply(mix);
     mix.render(buf);
     live.ctl.hand_over(mix);
-    let to = gain(live.ctl.volume.load(Ordering::Relaxed));
+    let to = live.ctl.gain();
     for (o, x) in out.iter_mut().zip(at_gain(buf, was.unwrap_or(to), to)) {
         *o = x.clamp(-1.0, 1.0);
     }
@@ -17458,6 +17474,7 @@ impl Player {
         eprintln!("musicbox: music through {}", out.driver());
         Ok(Player {
             ctl,
+            exports: Mutex::default(),
             news: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             frames,
@@ -17496,13 +17513,13 @@ impl Player {
             let mut mix = Mix::with(genre, seed, opts);
             let mut f = vec![0.0f32; 2 * CHUNK];
             let mut bytes = vec![0u8; 4 * CHUNK];
-            let mut was = gain(c.volume.load(Ordering::Relaxed));
+            let mut was = c.gain();
             // blocking writes pace the generator to the sound server
             while !st.load(Ordering::Relaxed) {
                 c.apply(&mut mix);
                 mix.render(&mut f);
                 c.hand_over(&mut mix);
-                let to = gain(c.volume.load(Ordering::Relaxed));
+                let to = c.gain();
                 for (o, x) in bytes.chunks_exact_mut(2).zip(at_gain(&f, was, to)) {
                     o.copy_from_slice(&to_i16(x).to_le_bytes());
                 }
@@ -17524,6 +17541,7 @@ impl Player {
         };
         let mut p = Player {
             ctl,
+            exports: Mutex::default(),
             news: Arc::default(),
             stop,
             frames,
@@ -17587,6 +17605,15 @@ impl Player {
 
     /// How loud it plays (per cent, as `gain` takes it), from the next
     /// buffer, eased in across it.
+    pub fn set_dim(&self, dim: u32) {
+        self.ctl.dimmed.store(100 - dim.min(100), Ordering::Relaxed);
+    }
+
+    /// Whether a song is still being exported.
+    pub fn exporting(&self) -> bool {
+        self.exports.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|t| !t.is_finished())
+    }
+
     pub fn set_volume(&self, volume: u32) {
         self.ctl.volume.store(volume.min(100), Ordering::Relaxed);
     }
@@ -17626,10 +17653,10 @@ impl Player {
         self.ctl.export.fetch_add(1, Ordering::Relaxed);
         let (ctl, news) = (self.ctl.clone(), self.news.clone());
         let say = move |s: String| *news.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-        let _ = std::thread::Builder::new().name("export".into()).spawn(move || {
+        let made = std::thread::Builder::new().name("export".into()).spawn(move || {
             // the piece as it began, handed over after the next buffer
             let t0 = Instant::now();
-            let e = loop {
+            let mut e = loop {
                 if let Some(e) = ctl.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     break e;
                 }
@@ -17639,6 +17666,11 @@ impl Player {
                 std::thread::sleep(Duration::from_millis(10));
             };
             let length = f64::from_bits(ctl.length.load(Ordering::Relaxed));
+            // (another length asked as it played: that song from its start, and
+            // an id that says it may differ)
+            if e.song.length != length {
+                (e.song.length, e.steady) = (length, false);
+            }
             let file = song_file(&e.id());
             say(format!("exporting {file}"));
             let path = dir.join(&file);
@@ -17650,6 +17682,9 @@ impl Player {
                 Err(err) => format!("export failed: {err}"),
             });
         });
+        let mut exports = self.exports.lock().unwrap_or_else(|e| e.into_inner());
+        exports.retain(|t| !t.is_finished());
+        exports.extend(made);
     }
 
     /// What became of the last export, once.
@@ -17678,6 +17713,9 @@ impl Drop for Player {
             let _ = c.wait();
         }
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        for t in std::mem::take(&mut *self.exports.lock().unwrap_or_else(|e| e.into_inner())) {
             let _ = t.join();
         }
     }
@@ -17993,7 +18031,12 @@ fn export_piece(e: Engine, length: f64, path: &str) -> Result<f64, String> {
     let pcm: Vec<i16> = render_piece(e, length).into_iter().map(to_i16).collect();
     let secs = pcm.len() as f64 / 2.0 / SR as f64;
     let bytes = if path.to_lowercase().ends_with(".wav") { wav_bytes(&pcm) } else { mp3::encode(&pcm, RATE, &tags)? };
-    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+    // (whole or not at all, and one there before kept till then)
+    let part = format!("{path}.part");
+    std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{path}: {e}")
+    })?;
     Ok(secs)
 }
 
@@ -18357,13 +18400,19 @@ mod tests {
                     assert!(waited < 60.0, "{}: never", name(g));
                 }
                 let now = m.now();
-                assert_eq!((now.sid, now.piece, now.key, now.mode), (Some(id), was.piece, was.key, was.mode), "{}", name(g));
+                assert_eq!(
+                    (now.sid, now.piece, now.key, now.mode),
+                    (Some(id), was.piece, was.key, was.mode),
+                    "{}",
+                    name(g)
+                );
                 assert!((now.bpm - was.bpm).abs() < 1e-6, "{}", name(g));
                 assert_eq!((m.hist.len(), m.hist[0].0), (1, id));
                 assert_eq!(m.hist[0].1.as_ref().expect("kept").opts, opts, "{}", name(g));
                 // the same music: its section and its bar in it; and its
                 // chords, or a section's start
-                let voiced = |v: Voices| Engine::at(&SongId { opts: Opts { voices: v, ..opts }, ..id }).seek(now.elapsed);
+                let voiced =
+                    |v: Voices| Engine::at(&SongId { opts: Opts { voices: v, ..opts }, ..id }).seek(now.elapsed);
                 let (a, b) = (voiced(Voices::Synth).expect("begun"), voiced(Voices::Recorded).expect("begun"));
                 assert_eq!((a.song.sec, a.song.sec_bar), (b.song.sec, b.song.sec_bar), "{}", name(g));
                 let first = m.cur.song.sec_bar <= 1;
@@ -18371,7 +18420,12 @@ mod tests {
                 // where the song has its bars, made on its recordings
                 let own = Engine::at(&id).seek(now.elapsed).expect("begun");
                 let (at, len) = m.cur.cur;
-                assert!((at - own.cur.0).abs() < 2.0 && (len - own.cur.1).abs() < 2.0, "{}: {at} {:?}", name(g), own.cur);
+                assert!(
+                    (at - own.cur.0).abs() < 2.0 && (len - own.cur.1).abs() < 2.0,
+                    "{}: {at} {:?}",
+                    name(g),
+                    own.cur
+                );
             }
         }
     }
@@ -18443,6 +18497,173 @@ mod tests {
     /// A song made again from its id is the song as it played, to the byte:
     /// the first of the music, the next song of the same run, after a skip,
     /// after a genre change, and made another way (again from its start).
+    /// The notes the song `id` is written as (when, on what, which and how
+    /// long; not how loud nor the sound itself), as one number.
+    fn written(id: &str) -> u64 {
+        let id = SongId::parse(id).expect("an id");
+        let mut e = Engine::at(&id);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |x: u64| {
+            for b in x.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        let mut bars = 0;
+        loop {
+            e.ev.sort_by_key(|x| x.0);
+            for (t, ev) in &e.ev {
+                match *ev {
+                    Ev::Hit { ch, kind, .. } => [*t, 1, ch as u64, kind as u64].map(&mut add),
+                    Ev::Note { ch, note, len, .. } => {
+                        [*t, 2, ch as u64, ((note * 100.0).round() as i64 as u64) << 20 | (len * 100.0).round() as u64]
+                            .map(&mut add)
+                    }
+                    Ev::Riser { .. } => [*t, 3, 0, 0].map(&mut add),
+                };
+            }
+            bars += 1;
+            if e.song.piece_over() || bars > 400 {
+                return h;
+            }
+            let start = e.pos;
+            e.ev.clear();
+            let (o, song, syn, ev) = (e.opts, &mut e.song, &mut e.syn, &mut e.ev);
+            let len = samples::hidden(o.synth(), o.nets(), || song.bar(syn, start, ev));
+            e.pos += len;
+        }
+    }
+
+    /// The songs whose notes are pinned: each genre with less variety and
+    /// with more, mixes, a run's second song, a length asked, the optimiser's
+    /// settings and the network's tunes.
+    fn pinned() -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for g in GENRES.iter().map(|g| g.to_lowercase()) {
+            v.push(format!("{g}.7.0.1.s"));
+            v.push(format!("{g}.7.0.1.sv"));
+        }
+        for id in
+            ["celtic+ska.3.0.1", "rock+techno.3.0.1", "ambient+90s.3.0.1", "gamelan+rock.3.0.1", "praise+polka.3.0.1"]
+        {
+            v.push(format!("{id}.s"));
+            v.push(format!("{id}.sv"));
+        }
+        for id in [
+            "ska.11.1.2.s",
+            "70s.11.0.2.s",
+            "2010s.11.0.2.sv",
+            "western.5.0.1.90s.s",
+            "80s.5.0.1.90s.sv",
+            "ska.5.0.1.os",
+        ] {
+            v.push(id.into());
+        }
+        v
+    }
+
+    #[test]
+    #[ignore = "prints the notes' numbers, for the table of the test below"]
+    fn print_the_pins() {
+        for id in pinned() {
+            println!("PIN {id} {:016x}", written(&id));
+        }
+    }
+
+    /// An id makes the music it always did. A row that fails is a song someone
+    /// kept, or sent, now playing something else: mend the composer, not the
+    /// row. (New ones are added, `print_the_pins`; none is ever changed. Those
+    /// without a v are as in the versions from before there was any.)
+    #[test]
+    fn ids_make_the_music_they_did() {
+        let changed: Vec<&str> = PINS.iter().filter(|(id, h)| written(id) != *h).map(|x| x.0).collect();
+        assert!(changed.is_empty(), "these play other notes now: {changed:?}");
+        assert!(pinned().iter().all(|id| PINS.iter().any(|p| p.0 == id)), "a song with no row");
+    }
+
+    #[rustfmt::skip]
+    const PINS: &[(&str, u64)] = &[
+        ("ambient.7.0.1.s", 0x92e5d74ccef88f39),
+        ("ambient.7.0.1.sv", 0xce9c534dc35accbc),
+        ("techno.7.0.1.s", 0xed73a4d346a3d0f5),
+        ("techno.7.0.1.sv", 0x984d07d73fd3febf),
+        ("synthwave.7.0.1.s", 0x5a04a1c790bbaf40),
+        ("synthwave.7.0.1.sv", 0x698e305dccee7f27),
+        ("lo-fi.7.0.1.s", 0x19a0e2b5f16091eb),
+        ("lo-fi.7.0.1.sv", 0x9134f0ec4d18a820),
+        ("polka.7.0.1.s", 0xff1103b5d6a9ab45),
+        ("polka.7.0.1.sv", 0xc9593ddf1e35f42d),
+        ("tavern.7.0.1.s", 0x1fa4a5de77da1a5b),
+        ("tavern.7.0.1.sv", 0x29c4def98962e1ba),
+        ("ska.7.0.1.s", 0x476e360f015e06c0),
+        ("ska.7.0.1.sv", 0x78a612d322627f72),
+        ("mariachi.7.0.1.s", 0x6a73cb2d4f7782cc),
+        ("mariachi.7.0.1.sv", 0xa76a922c5cb5159d),
+        ("gamelan.7.0.1.s", 0x70f9f928c1acea3d),
+        ("gamelan.7.0.1.sv", 0x5c7dcdbc3be082d9),
+        ("starconflict.7.0.1.s", 0x7548a1bf0100f37a),
+        ("starconflict.7.0.1.sv", 0x56e96bbb2f54fd2c),
+        ("celtic.7.0.1.s", 0x44b34eef09a24058),
+        ("celtic.7.0.1.sv", 0x54fe8f4be86478f0),
+        ("western.7.0.1.s", 0x1c1e30c576f8a5c4),
+        ("western.7.0.1.sv", 0x14eff962873b459b),
+        ("classical.7.0.1.s", 0xa708e0dc666ff947),
+        ("classical.7.0.1.sv", 0x41943be98b42ac7a),
+        ("orchestra.7.0.1.s", 0xd75144acd11a7712),
+        ("orchestra.7.0.1.sv", 0x23385c60ea7fe0c1),
+        ("rock.7.0.1.s", 0xfbb0e0f5cccb4f4c),
+        ("rock.7.0.1.sv", 0xdec068f9a372e5e6),
+        ("60s.7.0.1.s", 0xd06c15e2c74c73c7),
+        ("60s.7.0.1.sv", 0xdca7a58f830b73c5),
+        ("70s.7.0.1.s", 0xb52d1206b4a7c86d),
+        ("70s.7.0.1.sv", 0x322a7b2ba5c24a4d),
+        ("80s.7.0.1.s", 0xe87d45826ce626cd),
+        ("80s.7.0.1.sv", 0x1cfa9fc36ddec20f),
+        ("90s.7.0.1.s", 0xf8c29def8a1f54a1),
+        ("90s.7.0.1.sv", 0x46e813937636b626),
+        ("2000s.7.0.1.s", 0x54aa5b850edbc727),
+        ("2000s.7.0.1.sv", 0x66b40e74b0928346),
+        ("2010s.7.0.1.s", 0x92557aaf4fa2ee01),
+        ("2010s.7.0.1.sv", 0x5eaf1fe50003e660),
+        ("2020s.7.0.1.s", 0x13ebd627f862defc),
+        ("2020s.7.0.1.sv", 0xa18167ae2fefe749),
+        ("kenyan.7.0.1.s", 0x4c33714f6abe4b95),
+        ("kenyan.7.0.1.sv", 0x9f5af8b8782d08b3),
+        ("yoga.7.0.1.s", 0x3c5563690fb56e40),
+        ("yoga.7.0.1.sv", 0x8c016078ff0dd42e),
+        ("elevator.7.0.1.s", 0x41515217686df292),
+        ("elevator.7.0.1.sv", 0x9b0d156b1980d2c0),
+        ("corporate.7.0.1.s", 0xb344b892c4dce2d9),
+        ("corporate.7.0.1.sv", 0x5bbe2946213c0d99),
+        ("worship.7.0.1.s", 0x217f19aeddc7cb23),
+        ("worship.7.0.1.sv", 0x6fd1010f9d459ca7),
+        ("praise.7.0.1.s", 0x5ab1fa7de8035701),
+        ("praise.7.0.1.sv", 0x8308bd94dae298e2),
+        ("celtic+ska.3.0.1.s", 0x1b7805e8265114c1),
+        ("celtic+ska.3.0.1.sv", 0xe4a9daee8f58e792),
+        ("rock+techno.3.0.1.s", 0xb50d00c7cbc25fed),
+        ("rock+techno.3.0.1.sv", 0xc7697f3a723ae156),
+        ("ambient+90s.3.0.1.s", 0x26cfdc9fbd711fef),
+        ("ambient+90s.3.0.1.sv", 0x06d4c56be14a26a5),
+        ("gamelan+rock.3.0.1.s", 0x817129409e5bd2e6),
+        ("gamelan+rock.3.0.1.sv", 0x1a9698fdb4fd55f7),
+        ("praise+polka.3.0.1.s", 0x9d83fd3f3fd03abf),
+        ("praise+polka.3.0.1.sv", 0x62e98f3fcf885a71),
+        ("ska.11.1.2.s", 0x6ec7681436b60f26),
+        ("70s.11.0.2.s", 0x22f25a53a762b44d),
+        ("2010s.11.0.2.sv", 0x3e48f43d64ca7cd3),
+        ("western.5.0.1.90s.s", 0x3895958b520c3ef5),
+        ("80s.5.0.1.90s.sv", 0x87873e6bd8bad5bb),
+        ("ska.5.0.1.os", 0xbe0814aa25e75ff5),
+    ];
+
+    #[test]
+    fn an_id_asks_for_nothing_endless() {
+        assert!(SongId::parse("ska.1.0.10000").is_some());
+        assert!(SongId::parse("ska.1.0.4000000000").is_none());
+        assert!(SongId::parse("ska.1.0.1.3600s").is_some());
+        assert!(SongId::parse("ska.1.0.1.99999999s").is_none());
+    }
+
     #[test]
     fn a_song_comes_back_from_its_id() {
         let check = |m: &Mix| {

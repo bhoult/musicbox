@@ -1441,7 +1441,8 @@ mod tests {
                     let (l, h) = if k == 0 { (-3, 12) } else { (-1, 15) };
                     let mel = ce_part(&mut r, ty, bs as u16, beat as u16, &chords, mode, l, h);
                     let minor = |q: u8| matches!(q, Q_MIN | Q_MIN7 | Q_MIN9 | Q_MADD9 | Q_DIM | Q_HDIM7 | Q_DIM7);
-                    let notes: Vec<String> = mel.iter().map(|n| format!("[{},{},{}]", n.step, n.len, n.pitch)).collect();
+                    let notes: Vec<String> =
+                        mel.iter().map(|n| format!("[{},{},{}]", n.step, n.len, n.pitch)).collect();
                     let ch: Vec<String> =
                         chords.iter().map(|c| format!("[{},{}]", c.root.rem_euclid(12), minor(c.q))).collect();
                     out += &format!(

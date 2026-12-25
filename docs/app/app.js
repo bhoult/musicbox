@@ -126,6 +126,7 @@ function withText(text, f) {
 }
 
 function say(text, kind = 'note') {
+  if (kind === 'error') $('said').textContent = text;
   if (u) withText(text, (p, n) => ui.mb_ui_say(u, kind === 'error' ? 1 : 0, p, n));
 }
 
@@ -191,8 +192,11 @@ function sdlKey(e) {
 }
 
 document.addEventListener('keydown', (e) => {
+  // (a key the window has no use for is the browser's, Tab among them, and
+  // begins nothing)
+  if (e.altKey || e.key === 'Tab') return;
+  if (e.ctrlKey || e.metaKey ? !/^[cv]$/i.test(e.key) : sdlKey(e) === null) return;
   if (!start()) return;
-  if (e.altKey) return;
   if (e.ctrlKey || e.metaKey) {
     // Ctrl-C copies the song's id; Ctrl-V is the paste that follows; the
     // rest are the browser's
@@ -313,6 +317,25 @@ function step() {
 // what the window asks: the page's own at once, the worker's in order once
 // the music has begun
 let chain = Promise.resolve();
+const AT_ONCE = new Set(['skip', 'replay', 'playing', 'seek', 'length', 'effects']);
+
+// how loud it plays: the volume, and less as it fades to stop by itself
+let dim = 1;
+function loud(volume) {
+  gain?.gain.setTargetAtTime((volume / 100) ** 3 * dim, audio.currentTime, 0.02);
+}
+
+// a link that plays the song: to whom a phone's own sheet sends it, else copied
+function share(a) {
+  const url = `${location.origin}${location.pathname}#${a.id}`;
+  const copy = () =>
+    (navigator.clipboard?.writeText(url) ?? Promise.reject(new Error('no clipboard'))).then(
+      () => say(`copied a link to ${a.id}`),
+      () => say('this browser would not copy it: copy the address instead', 'error'),
+    );
+  if (!coarse.matches || !navigator.share) return copy();
+  navigator.share({ title: `${a.title}, on musicbox`, url }).catch((e) => e.name !== 'AbortError' && copy());
+}
 
 function perform(a) {
   switch (a.do) {
@@ -345,7 +368,14 @@ function perform(a) {
       return;
     case 'volume':
       keep('musicbox.volume', String(a.volume));
-      if (gain) gain.gain.setTargetAtTime((a.volume / 100) ** 3, audio.currentTime, 0.02);
+      loud(a.volume);
+      return;
+    case 'dim':
+      dim = a.dim / 100;
+      loud(uiState().volume);
+      return;
+    case 'share':
+      share(a);
       return;
     case 'effects':
       keepEffects(a.fx);
@@ -354,6 +384,9 @@ function perform(a) {
       if (!started) goAsked = true;
       break;
   }
+  // (once there is music, what acts on it does so at once, whatever is
+  // being fetched meanwhile)
+  if (sounding && AT_ONCE.has(a.do)) return void toWorker(a);
   chain = chain.then(() => ready).then(() => toWorker(a)).catch((e) => say(String(e.message ?? e), 'error'));
 }
 
@@ -363,40 +396,66 @@ function stand(on) {
   worker.postMessage({ type: 'standin', on });
 }
 
-// Music set playing (`play`) once what it is played on is in (`got`: a
-// promise of how it can be made after all). The first music does not wait
-// long: the synthesiser begins it, and it goes over to its recordings where
-// it is when they come. What is asked while that lasts is played so too.
-async function bring(code, got, play) {
+// Music set playing (`play`) once what it is played on is in (`load`, given
+// this asking's number: what is asked later overtakes it). What it is made
+// as (`code`) does not change if that will not come: the synthesiser stands
+// in, and it is tried again. Music does not wait long, the first or another
+// genre's: the synthesiser begins it, and it goes over to its recordings where it is when
+// they come; what is asked while that lasts is played so too. Done once the
+// music asked for plays, or something later has been asked.
+const due = [];
+// (a load that failed, to try again)
+let lacking = null;
+const TRIES = [5, 15, 30, 60, 120];
+
+function bring(code, load, play, whole = false) {
   const mine = ++asked;
-  const settle = (c) => {
-    cur.opts = c;
-    if (c !== code) worker.postMessage({ type: 'opts', code: c });
-    stand(false);
+  const recorded = voicesOf(code) !== 'synth';
+  cur.opts = code;
+  lacking = null;
+  if (whole) due.length = 0;
+  due.push(play);
+  const flush = () => {
+    for (const f of due.splice(0)) f();
+    sounding = true;
   };
-  if (voicesOf(code) !== 'synth' && (standing || !sounding)) {
-    const soon = !standing && (await Promise.race([got.then(() => true), new Promise((r) => setTimeout(r, GRACE, false))]));
-    if (!soon) {
-      stand(true);
-      cur.opts = code;
-      play();
-      sounding = true;
-      say('on the synthesiser till the recordings are in');
-      got.then(
-        (c) => mine === asked && settle(c),
-        (e) => {
-          say(String(e.message ?? e), 'error');
-          if (mine === asked) settle(onSynth(code));
-        },
-      );
-      return;
-    }
-  }
-  const c = await got;
-  play();
-  sounding = true;
-  settle(c);
+  const again = (tries) =>
+    load(mine).then(
+      () => {
+        if (mine !== asked) return;
+        flush();
+        stand(false);
+        lacking = null;
+        ui.mb_ui_made(u, code, 1);
+      },
+      (e) => {
+        if (mine !== asked) return;
+        if (recorded) stand(true);
+        flush();
+        ui.mb_ui_made(u, code, 0);
+        say(`no recordings (${e.message ?? e}): the synthesiser plays`, 'error');
+        // (tried again: in a while, or as soon as there is a network)
+        const retry = () => mine === asked && lacking === retry && ((lacking = null), again(tries + 1));
+        lacking = retry;
+        if (tries < TRIES.length) setTimeout(retry, 1000 * TRIES[tries]);
+      },
+    );
+  // (tunes a network writes are part of the music: those come first)
+  const tunes = code & 2 ? loadTunes().catch((e) => say(`no network tunes: ${e.message}`, 'error')) : null;
+  const begin = async () => {
+    if (tunes) await tunes;
+    const all = again(0);
+    if (!recorded) return all;
+    const soon = !standing && (await Promise.race([all.then(() => true), new Promise((r) => setTimeout(r, GRACE, false))]));
+    if (soon || mine !== asked || !due.length) return;
+    stand(true);
+    flush();
+    say('on the synthesiser till the recordings are in');
+  };
+  return begin();
 }
+
+addEventListener('online', () => lacking?.());
 
 async function toWorker(a) {
   switch (a.do) {
@@ -417,46 +476,37 @@ async function toWorker(a) {
       worker.postMessage({ type: 'effects', fx: a.fx });
       return;
     case 'export':
-      return exportSong();
-    case 'genre': {
-      Object.assign(cur, { primary: a.primary, drums: a.drums < 0 ? null : a.drums });
-      const code = cur.opts;
-      const got = voicesOf(code) === 'synth' ? Promise.resolve() : loadRecordings(cur.primary, cur.drums).catch(() => {});
-      return bring(
-        code,
-        got.then(() => code),
-        () => worker.postMessage({ type: 'genre', primary: a.primary, drums: a.drums < 0 ? null : a.drums }),
-      );
-    }
-    case 'opts': {
-      if (a.code & 2) await loadTunes();
-      return bring(a.code, fetched(cur.primary, cur.drums, a.code), () => worker.postMessage({ type: 'opts', code: a.code }));
-    }
+      // (in its own time: nothing waits for it)
+      exportSong().catch((e) => say(`not exported: ${e.message ?? e}`, 'error'));
+      return;
+    // (waited for here only till there is music: after that, what is asked
+    // next need not wait for this)
+    case 'genre':
+    case 'opts':
     case 'go': {
-      Object.assign(cur, { primary: a.primary, drums: a.drums < 0 ? null : a.drums });
-      if (a.opts & 2) await loadTunes();
-      return bring(a.opts, fetched(cur.primary, cur.drums, a.opts), () => worker.postMessage({ type: 'go', text: a.id }));
+      if (a.do !== 'opts') Object.assign(cur, { primary: a.primary, drums: a.drums < 0 ? null : a.drums });
+      const code = a.do === 'genre' ? cur.opts : a.do === 'opts' ? a.code : a.opts;
+      const m = {
+        genre: { type: 'genre', primary: cur.primary, drums: cur.drums },
+        opts: { type: 'opts', code },
+        go: { type: 'go', text: a.id },
+      }[a.do];
+      const begun = bring(code, fetched(code), () => worker.postMessage(m), a.do === 'go');
+      return sounding ? undefined : begun;
     }
   }
 }
 
-// what music made as `code` (Opts::code) asks fetched for the genre and
-// drummer: the recordings, the network's instruments, the tunes networks;
-// how it can be made (on the synthesiser when the recordings will not load)
-async function fetched(primary, drums, code) {
-  const voices = voicesOf(code);
-  if (voices !== 'synth') {
-    try {
-      await loadRecordings(primary, drums);
-      if (voices === 'network') await loadNets();
-    } catch (e) {
-      say(`no recordings (${e.message}): the synthesiser plays`, 'error');
-      code = onSynth(code);
-      ui.mb_ui_made(u, code, 0);
-    }
-  }
-  if (code & 2) await loadTunes();
-  return code;
+// what music made as `code` (Opts::code) is played on, fetched for the
+// genre and drummer now asked: the recordings, the network's instruments
+function fetched(code) {
+  const { primary, drums } = cur;
+  return async (mine) => {
+    const voices = voicesOf(code);
+    if (voices === 'synth') return;
+    await loadRecordings(primary, drums, mine);
+    if (voices === 'network' && mine === asked) await loadNets();
+  };
 }
 
 // ---- the recordings: the tables, then each group a genre plays, fetched,
@@ -473,8 +523,8 @@ function groupsFor(primary, drums) {
   return [...new Set([...names.flatMap((n) => rec.index.genres[n] ?? []), ...mix])].sort((a, b) => a - b);
 }
 
-function loadRecordings(primary, drums) {
-  rec.queue = rec.queue.catch(() => {}).then(() => fetchRecordings(primary, drums));
+function loadRecordings(primary, drums, mine) {
+  rec.queue = rec.queue.catch(() => {}).then(() => fetchRecordings(primary, drums, mine));
   return rec.queue;
 }
 
@@ -482,8 +532,30 @@ async function tables() {
   if (rec.index) return;
   const [j, b] = await Promise.all([fetch(`${SAMPLES}pack.json${V}`), fetch(`${PACK}pack.bin${V}`)]);
   if (!j.ok || !b.ok) throw new Error(`the tables did not load (${j.status} ${b.status})`);
-  rec.index = await j.json();
-  rec.meta = await b.arrayBuffer();
+  // (both whole before either counts)
+  const [index, meta] = await Promise.all([j.json(), b.arrayBuffer()]);
+  worker.postMessage({ type: 'pack', meta: meta.slice(0) });
+  Object.assign(rec, { index, meta });
+}
+
+// the recording at `url`, decoded; one kept from another visit that will
+// not decode is let go, and fetched afresh
+async function decoded(url, name, decode) {
+  const get = async (o) => {
+    const r = await fetch(url, o);
+    if (!r.ok) throw new Error(`${name}: ${r.status}`);
+    return r.arrayBuffer();
+  };
+  const bytes = await get();
+  try {
+    return await decode(bytes);
+  } catch {
+    await globalThis.caches
+      ?.open('musicbox')
+      .then((c) => c.delete(new URL(url, location).href))
+      .catch(() => {});
+    return decode(await get({ cache: 'reload' }));
+  }
 }
 
 // group `g`'s stream, decoded to 16-bit as the engine keeps it: its mono
@@ -495,9 +567,7 @@ async function decodeGroup(g) {
   const mono = info.mono;
   const pcm = new Int16Array(mono + 2 * (info.frames - mono));
   if (!info.frames) return pcm;
-  const r = await fetch(`${SAMPLES}${info.file}${R}`);
-  if (!r.ok) throw new Error(`${info.name}: ${r.status}`);
-  const d = await audio.decodeAudioData(await r.arrayBuffer());
+  const d = await decoded(`${SAMPLES}${info.file}${R}`, info.name, (b) => audio.decodeAudioData(b));
   const [l, rt] = [d.getChannelData(0), d.getChannelData(d.numberOfChannels > 1 ? 1 : 0)];
   const n = Math.min(l.length, info.frames);
   for (let k = 0; k < Math.min(n, mono); k++) pcm[k] = s16(l[k]);
@@ -515,14 +585,13 @@ async function decodeGroup(g) {
 async function decodePart(t) {
   const pcm = new Int16Array(t.n);
   if (!t.n) return pcm;
-  const r = await fetch(`${PACK}${t.g}.${t.k}.opus${R}`);
-  if (!r.ok) throw new Error(`${rec.index.groups[t.g].name}: ${r.status}`);
-  const bytes = await r.arrayBuffer();
-  let d = null;
-  try {
-    d = await new OfflineAudioContext(1, 1, LITE_RATE).decodeAudioData(bytes.slice(0));
-  } catch {}
-  if (!d || d.sampleRate % LITE_RATE) d = await audio.decodeAudioData(bytes);
+  const d = await decoded(`${PACK}${t.g}.${t.k}.opus${R}`, rec.index.groups[t.g].name, async (bytes) => {
+    let d = null;
+    try {
+      d = await new OfflineAudioContext(1, 1, LITE_RATE).decodeAudioData(bytes.slice(0));
+    } catch {}
+    return !d || d.sampleRate % LITE_RATE ? audio.decodeAudioData(bytes) : d;
+  });
   const [l, step] = [d.getChannelData(0), Math.round(d.sampleRate / LITE_RATE)];
   const n = Math.min(Math.floor(l.length / step), t.n);
   for (let k = 0; k < n; k++) pcm[k] = Math.max(-32768, Math.min(32767, Math.round(l[k * step] * 32768)));
@@ -536,10 +605,25 @@ async function decodePart(t) {
 // The lighter copy: each stream a part at a time (a minute and a half of
 // it), two decoded at a time, written into the group's room as they come;
 // and the room, the first time, for all such a device is to hold, so that
-// it is never made again larger.
-async function sendGroups(todo, to, progress) {
+// it is never made again larger. Each group is in `have` once handed over.
+// It stops between groups when `live` says no more are wanted, or when one
+// fails; either way nothing of it is still coming when it is done.
+async function sendGroups(todo, to, have, progress, live = () => true) {
   const idx = rec.index.groups;
   let done = 0;
+  let failed = null;
+  const together = async (n, one) => {
+    await Promise.all(
+      Array.from({ length: n }, async () => {
+        try {
+          while (await one());
+        } catch (e) {
+          failed ??= e;
+        }
+      }),
+    );
+    if (failed) throw failed;
+  };
   if (LITE) {
     // (the engine that plays keeps room for all it may come to hold; the
     // one that exports a song, for that song's alone)
@@ -561,18 +645,19 @@ async function sendGroups(todo, to, progress) {
         const [t, pcm] = [parts[next], got.get(next)];
         got.delete(next++);
         to.postMessage({ type: 'part', g: t.g, at: t.at, total: t.total, last: t.last, pcm }, [pcm.buffer]);
-        if (t.last) progress?.(++done);
+        if (t.last) {
+          have.add(t.g);
+          progress?.(++done);
+        }
       }
     };
-    await Promise.all(
-      [0, 1].map(async () => {
-        while (taken < parts.length) {
-          const i = taken++;
-          got.set(i, await decodePart(parts[i]));
-          hand();
-        }
-      }),
-    );
+    await together(2, async () => {
+      if (failed || taken >= parts.length || (!live() && parts[taken].k === 0)) return false;
+      const i = taken++;
+      got.set(i, await decodePart(parts[i]));
+      hand();
+      return true;
+    });
     return;
   }
   const kept = (g) => idx[g].mono + 2 * (idx[g].frames - idx[g].mono);
@@ -586,25 +671,23 @@ async function sendGroups(todo, to, progress) {
       const pcm = got.get(g);
       got.delete(g);
       to.postMessage({ type: 'group', g, pcm }, [pcm.buffer]);
+      have.add(g);
     }
   };
-  await Promise.all(
-    [0, 1, 2, 3].map(async () => {
-      while (left.length) {
-        const g = left.shift();
-        got.set(g, await decodeGroup(g));
-        progress?.(++done);
-        hand();
-      }
-    }),
-  );
+  await together(4, async () => {
+    if (failed || !left.length || !live()) return false;
+    const g = left.shift();
+    got.set(g, await decodeGroup(g));
+    progress?.(++done);
+    hand();
+    return true;
+  });
 }
 
-async function fetchRecordings(primary, drums) {
-  if (!rec.index) {
-    await tables();
-    worker.postMessage({ type: 'pack', meta: rec.meta.slice(0) });
-  }
+async function fetchRecordings(primary, drums, mine) {
+  const live = () => mine === asked;
+  if (!live()) return;
+  await tables();
   const need = groupsFor(primary, drums);
   let todo = need.filter((g) => !rec.have.has(g));
   if (!todo.length) return;
@@ -625,58 +708,77 @@ async function fetchRecordings(primary, drums) {
   const loading = (n, all) => ui.mb_ui_loading(u, n, all);
   loading(0, todo.length);
   try {
-    await sendGroups(todo, worker, (n) => {
+    const progress = (n) => {
       loading(n, todo.length);
       // (with music playing, the song's own line is left to be read)
       if (!standing) say(`loading recordings: ${n} of ${of}`);
-    });
+    };
+    await sendGroups(todo, worker, rec.have, progress, live);
   } finally {
     loading(0, 0);
   }
-  todo.forEach((g) => rec.have.add(g));
-  say('recordings loaded');
+  if (live()) say('recordings loaded');
 }
 
 // the tunes networks (models/index.tsv's "tunes" lines: the genre, then the
 // file), once
 async function loadTunes() {
   if (rec.tunes) return;
-  rec.tunes = [];
-  const r = await fetch(`app/models/index.tsv${V}`);
-  const lines = r.ok ? (await r.text()).split('\n').filter((l) => /^tunes\t/.test(l)) : [];
+  const lines = (await models()).filter((l) => /^tunes\t/.test(l));
+  const tunes = [];
   for (const line of lines) {
     const [, genre, , file] = line.split('\t');
     const g = st.genres.indexOf(genre.trim());
-    const f = await fetch(`app/models/${file.trim()}${V}`);
-    if (g < 0 || !f.ok) continue;
-    const bytes = await f.arrayBuffer();
-    rec.tunes.push({ genre: g, bytes });
-    worker.postMessage({ type: 'tunes', genre: g, bytes: bytes.slice(0) });
+    if (g >= 0) tunes.push({ genre: g, bytes: await model(file.trim()) });
   }
+  if (rec.tunes) return;
+  for (const { genre, bytes } of tunes) worker.postMessage({ type: 'tunes', genre, bytes: bytes.slice(0) });
+  rec.tunes = tunes;
+}
+
+// the models' index, a line each, and one of its files
+async function models() {
+  return new TextDecoder().decode(await model('index.tsv')).split('\n');
+}
+
+async function model(file) {
+  const r = await fetch(`app/models/${file}${V}`);
+  if (!r.ok) throw new Error(`${file}: ${r.status}`);
+  return r.arrayBuffer();
 }
 
 // the network's instruments (models/index.tsv: kind, name, articulation,
 // file), once, after the tables
 async function loadNets() {
   if (rec.nets) return;
-  const r = await fetch(`app/models/index.tsv${V}`);
-  const lines = r.ok ? (await r.text()).split('\n').filter((l) => /^(multi|gm)\t/.test(l)) : [];
-  rec.nets = [];
-  for (const line of lines) {
-    const f = await fetch(`app/models/${line.split('\t')[3].trim()}${V}`);
-    if (!f.ok) continue;
-    const bytes = await f.arrayBuffer();
-    rec.nets.push({ line, bytes });
-    worker.postMessage({ type: 'net', line, bytes: bytes.slice(0) });
+  const nets = [];
+  for (const line of (await models()).filter((l) => /^(multi|gm)\t/.test(l))) {
+    nets.push({ line, bytes: await model(line.split('\t')[3].trim()) });
   }
+  if (rec.nets) return;
+  for (const { line, bytes } of nets) worker.postMessage({ type: 'net', line, bytes: bytes.slice(0) });
+  rec.nets = nets;
 }
 
 // ---- the song playing saved: an MP3, by its id, made again on a worker of
 // its own with what it plays
 
-async function exportSong() {
+let exporting = Promise.resolve();
+
+function exportSong() {
   const n = st.now;
-  if (!n?.sid) return say('the song has not begun');
+  if (!n?.sid) return Promise.resolve(say('the song has not begun'));
+  // (one after another)
+  exporting = exporting.catch(() => {}).then(() => exportOne(n));
+  return exporting;
+}
+
+async function exportOne(n) {
+  // (on what it is to be played on, not what stands in for it)
+  if (voicesOf(n.opts) !== 'synth' && standing && !lacking) {
+    say(`exporting ${n.sid}.mp3 once its recordings are in…`);
+    await rec.queue.catch(() => {});
+  }
   // (a phone's memory: an engine of its own for each export, let go when
   // it has saved, holding the recordings the page holds now and no others)
   if (LITE) exporter?.terminate();
@@ -689,8 +791,7 @@ async function exportSong() {
       exporter.meta = true;
     }
     const todo = [...rec.have].filter((g) => !exporter.groups.has(g)).sort((a, b) => a - b);
-    await sendGroups(todo, exporter);
-    todo.forEach((g) => exporter.groups.add(g));
+    await sendGroups(todo, exporter, exporter.groups);
     if (rec.nets && !exporter.nets) {
       for (const { line, bytes } of rec.nets) exporter.postMessage({ type: 'net', line, bytes: bytes.slice(0) });
       exporter.nets = true;
@@ -766,8 +867,13 @@ function beginMedia() {
   };
   const turn = (on) => {
     if (on && audio.state !== 'running') audio.resume().catch(() => {});
+    if (on) media.silence.play().catch(() => {});
     if (uiState().playing !== on) ask(0);
   };
+  // (stopped by the device: headphones pulled out, a call, another player)
+  media.silence.addEventListener('pause', () => {
+    if (started && !media.silence.ended && media.state === 'playing') turn(false);
+  });
   const does = {
     play: () => turn(true),
     pause: () => turn(false),
@@ -789,17 +895,21 @@ function beginMedia() {
 // is not where it would have come to)
 function tellMedia() {
   const [s, n] = [navigator.mediaSession, st.now];
-  if (!s || !n?.sid) return;
+  if (!n?.sid) return;
   const [music, drums] = n.sid.split('.')[0].split('+');
   const title = `${music}${drums ? ` with ${drums} drums` : ''}, song ${n.piece}`;
-  if (title !== media.title && window.MediaMetadata) {
+  if (title !== media.title) {
     media.title = title;
+    $('said').textContent = title;
+    if (!s || !window.MediaMetadata) return;
     const artwork = [192, 512].map((x) => ({ src: `icon-${x}.png`, sizes: `${x}x${x}`, type: 'image/png' }));
     s.metadata = new MediaMetadata({ title, artist: 'musicbox', album: n.sid, artwork });
   }
+  if (!s) return;
   const state = n.stopped ? 'paused' : 'playing';
   if (state !== media.state) {
     media.state = s.playbackState = state;
+    if (!media.silence) return;
     if (n.stopped) media.silence?.pause();
     else media.silence?.play().catch(() => {});
   }
@@ -827,15 +937,30 @@ async function keepFiles() {
   }
   await sw.register('sw.js');
   const { active } = await sw.ready;
+  // (all it takes to open and begin with no network, whatever this visit
+  // has fetched of it so far)
+  const page = ['app.js', 'musicbox.wasm', 'worker.js', 'worklet.js', 'models/index.tsv'].map((f) => `app/${f}${V}`);
+  page[0] = document.querySelector('script[src*="app.js"]').src;
+  const core = [...page, `${SAMPLES}pack.json${V}`, `${PACK}pack.bin${V}`].map((f) => new URL(f, location).href);
   const had = performance
     .getEntriesByType('resource')
     .map((e) => e.name)
     .filter((n) => n.startsWith(new URL('app/', location).href) || n.startsWith(new URL(SAMPLES, location).href));
-  active.postMessage({ v: STAMPS.get('v'), r: STAMPS.get('r'), had });
+  active.postMessage({ v: STAMPS.get('v'), r: STAMPS.get('r'), core, had });
 }
 
 // ---- the window opened, and the music begun (the browser plays nothing
 // until a key or a click asks it to)
+
+// what the address names, after its #
+function named() {
+  const h = location.hash.slice(1);
+  try {
+    return decodeURIComponent(h);
+  } catch {
+    return h;
+  }
+}
 
 async function open() {
   // (a server that sends the module as anything but application/wasm:
@@ -864,7 +989,7 @@ async function open() {
       x.mb_ui_nets(lines.filter((l) => /^(multi|gm)\t/.test(l)).length, lines.some((l) => /^tunes\tceltic\t/.test(l)) ? 1 : 0);
     }, () => {});
   // the song the address names
-  const asked = decodeURIComponent(location.hash.slice(1));
+  const asked = named();
   if (asked) withText(asked, (p, n) => x.mb_ui_go(u, p, n));
   ready = new Promise((r) => (isReady = r));
   requestAnimationFrame(frame);
@@ -882,7 +1007,19 @@ function start() {
   }
   started = true;
   ui.mb_ui_started(u);
-  begin().catch((e) => say(`could not start: ${e.message}`, 'error'));
+  begin().catch((e) => {
+    // (as before it: the next key or click tries again)
+    say(`could not start: ${e.message}`, 'error');
+    audio?.close().catch(() => {});
+    media.silence?.pause();
+    worker?.terminate();
+    audio = analyser = gain = worker = null;
+    ui.mb_ui_unstarted(u);
+    started = sounding = standing = false;
+    // (another worker has been handed nothing)
+    rec.have.clear();
+    Object.assign(rec, { index: null, meta: null, nets: null, tunes: null });
+  });
   return true;
 }
 
@@ -909,7 +1046,8 @@ async function begin() {
   gain.connect(ctx.destination);
   node.port.onmessage = (e) => {
     st.now = JSON.parse(e.data.now);
-    withText(e.data.now, (p, n) => ui.mb_ui_now(u, p, n));
+    // (a page out of sight draws no frames: what is asked is seen to here)
+    if (withText(e.data.now, (p, n) => ui.mb_ui_now(u, p, n)) && document.hidden) step();
     tellMedia();
     // the song's id in the address, to copy as a link
     if (st.now.sid && st.now.sid !== st.sid) {
@@ -923,6 +1061,8 @@ async function begin() {
     worker.onmessage = (e) => {
       if (e.data.type === 'genres') r(e.data.genres);
       else if (e.data.type === 'error') say(e.data.error, 'error');
+      // (no memory for it: to be fetched again when next it is wanted)
+      else if (e.data.type === 'lost') rec.have.delete(e.data.g);
     };
   });
   // silent till the first song is ready to begin (`bring`)
@@ -941,8 +1081,7 @@ async function begin() {
   node.port.postMessage({ port: ch.port2 }, [ch.port2]);
   st.genres = await genres;
   if (!goAsked) {
-    if (s.opts & 2) await loadTunes();
-    await bring(s.opts, fetched(cur.primary, cur.drums, s.opts), () => {
+    await bring(s.opts, fetched(s.opts), () => {
       worker.postMessage({ type: 'opts', code: s.opts });
       worker.postMessage({ type: 'playing', on: s.playing });
     });
@@ -951,10 +1090,10 @@ async function begin() {
 }
 
 window.addEventListener('hashchange', () => {
-  const asked = decodeURIComponent(location.hash.slice(1));
+  const asked = named();
   if (u && asked && asked !== st.sid) withText(asked, (p, n) => ui.mb_ui_go(u, p, n));
 });
 
 open().catch((e) => {
-  document.body.append(Object.assign(document.createElement('p'), { className: 'failed', textContent: `musicbox could not open: ${e.message}` }));
+  document.body.append(Object.assign(document.createElement('p'), { className: 'failed', role: 'alert', textContent: `musicbox could not open: ${e.message}` }));
 });

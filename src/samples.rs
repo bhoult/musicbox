@@ -3028,6 +3028,10 @@ impl Partial {
         if n != want {
             return Err(format!("{name}: {n} samples, not {want}"));
         }
+        // (one begun and never settled, given up on: its room is this one's)
+        if let Some((_, begun)) = self.filling.take() {
+            self.bank.data.truncate(begun);
+        }
         let base = self.bank.data.len();
         if self.bank.data.try_reserve_exact(n).is_err() {
             return Err(format!("{name}: no memory for it ({} MB)", 2 * n / 1_000_000));

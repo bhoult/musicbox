@@ -163,7 +163,7 @@ impl Term {
                 // Esc cancels; an arrow's sequence is let by
                 0x1b => {
                     if b.get(i + 1).is_some_and(|&c| c == b'[' || c == b'O') {
-                        i += 2;
+                        i += sequence(&b[i..]) - 1;
                     } else {
                         self.edit = None;
                     }
@@ -171,7 +171,7 @@ impl Term {
                 0x7f | 0x08 => {
                     text.pop();
                 }
-                c if c.is_ascii_graphic() && text.len() < if *typing == Typing::Song { 48 } else { 12 } => {
+                c if c.is_ascii_graphic() && text.len() < if *typing == Typing::Song { 200 } else { 12 } => {
                     text.push(c as char)
                 }
                 _ => {}
@@ -184,7 +184,8 @@ impl Term {
     /// Redraws the lines: at once when they change, at most 30 times a second
     /// while the equalizer moves, else twice a second.
     pub fn draw(&mut self, tap: &Tap, now: &Now, st: &State, window: bool) {
-        let cols = cols().saturating_sub(1).max(20);
+        let (cols, rows) = size();
+        let cols = cols.saturating_sub(1).max(1);
         let mut lines: Vec<Line> = Vec::new();
 
         let playing = if now.bpm > 0.0 { now.id } else { st.id() };
@@ -324,7 +325,7 @@ impl Term {
         lines.push(l);
         let mut l = Line::new(cols);
         l.push(if !now.stopped { "  s stop  " } else { "  s start  " }, "2");
-        l.push("r replay  x export mp3  c copy its id  d v type or paste one  k keep it  q quit", "2");
+        l.push("r replay  x export mp3  c copy its id  u a link  d v type or paste one  k keep it  q quit", "2");
         lines.push(l);
         let mut l = Line::new(cols);
         l.push("  [ ] length ", "2");
@@ -353,6 +354,10 @@ impl Term {
             }
             if row.start == 0 {
                 l.push("  (100%: as the genre has it)", "2");
+            } else {
+                l.push("  z sleep ", "2");
+                let left = st.sleep_left();
+                l.push(&left.map_or("off".into(), |m| format!("{m} min")), if left.is_some() { "1;36" } else { "36" });
             }
             lines.push(l);
         }
@@ -385,6 +390,8 @@ impl Term {
         l.push(if o.varied { "more" } else { "less" }, lit(!o.varied));
         lines.push(l);
 
+        // (no more than there are rows for: more would scroll at every drawing)
+        lines.truncate(rows.max(1));
         let text: String = lines.iter().map(|l| l.out.as_str()).collect::<Vec<_>>().join("\n");
         let due = match &self.last {
             Some((t, at)) => *t != text && at.elapsed().as_millis() >= 30 || at.elapsed().as_millis() >= 500,
@@ -496,10 +503,17 @@ impl Line {
     }
 }
 
-fn cols() -> usize {
+/// The terminal's columns and rows.
+fn size() -> (usize, usize) {
     let mut w = Winsize::default();
     let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut w as *mut Winsize) } == 0;
-    if ok && w.cols > 0 { w.cols as usize } else { 80 }
+    if ok && w.cols > 0 && w.rows > 0 { (w.cols as usize, w.rows as usize) } else { (80, 24) }
+}
+
+/// The bytes of the escape sequence at the start of `b` (ESC [ or ESC O, what
+/// goes with it, and the letter or ~ that ends it).
+fn sequence(b: &[u8]) -> usize {
+    b.iter().skip(2).position(|c| (0x40..=0x7E).contains(c)).map_or(b.len(), |n| n + 3)
 }
 
 /// The key at the start of `b` as it comes from a terminal (arrows as
@@ -507,14 +521,17 @@ fn cols() -> usize {
 fn parse_key(b: &[u8]) -> (Option<Action>, usize) {
     let a = match b[0] {
         0x1b if b.get(1).is_some_and(|&c| c == b'[' || c == b'O') => {
-            let a = match b.get(2) {
+            let n = sequence(b);
+            // (a plain arrow; with Ctrl or Shift held, or a function key: no
+            // key of musicbox's)
+            let a = match b.get(2).filter(|_| n == 3) {
                 Some(b'C') => Some(Action::Genre(1)),
                 Some(b'D') => Some(Action::Genre(-1)),
                 Some(b'A') => Some(Action::Drums(1)),
                 Some(b'B') => Some(Action::Drums(-1)),
                 _ => None,
             };
-            return (a, 3.min(b.len()));
+            return (a, n);
         }
         0x1b => Some(Action::Quit),
         b'q' | b'Q' => Some(Action::Quit),
@@ -529,6 +546,8 @@ fn parse_key(b: &[u8]) -> (Option<Action>, usize) {
         b',' | b'<' => Some(Action::Seek(-SEEK_SECS)),
         b'.' | b'>' => Some(Action::Seek(SEEK_SECS)),
         b'x' | b'X' => Some(Action::Export),
+        b'u' | b'U' => Some(Action::Share),
+        b'z' | b'Z' => Some(Action::Sleep),
         b'[' => Some(Action::Longer(-1)),
         b']' => Some(Action::Longer(1)),
         b'-' | b'_' => Some(Action::Louder(-1)),
@@ -636,5 +655,13 @@ mod tests {
         assert!(l.out.ends_with("ghij"));
         l.right("x", "");
         assert_eq!(l.width, 10);
+    }
+
+    #[test]
+    fn keys_that_are_not_its_own_do_nothing() {
+        assert_eq!(parse_keys(b"\x1b[C"), vec![Action::Genre(1)]);
+        assert_eq!(parse_keys(b"\x1bOA"), vec![Action::Drums(1)]);
+        // Ctrl-Right, F5, F12, Delete, and a key after them
+        assert_eq!(parse_keys(b"\x1b[1;5C\x1b[15~\x1b[24~\x1b[3~k"), vec![Action::Keep]);
     }
 }

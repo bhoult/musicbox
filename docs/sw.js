@@ -17,15 +17,14 @@ async function put(key, r) {
   if (r.ok && r.status === 200) await (await caches.open(KEPT)).put(key, r).catch(() => {});
 }
 
+// (kept only once all it takes to begin is kept too: see the message below)
 async function page(e) {
-  const fresh = fetch(e.request).then((r) => {
-    e.waitUntil(put(HOME, r.clone()));
-    return r;
-  });
+  const fresh = fetch(e.request);
   const kept = await caches.match(HOME);
   if (!kept) return fresh;
   const late = new Promise((r) => setTimeout(r, WAIT, null));
-  return (await Promise.race([fresh.catch(() => null), late])) ?? kept;
+  const r = await Promise.race([fresh.catch(() => null), late]);
+  return r?.ok ? r : kept;
 }
 
 // a recording: the one kept, for good. A file of the page's: the one kept,
@@ -55,21 +54,31 @@ self.addEventListener('fetch', (e) => {
   }
 });
 
-// the page, open: its stamps (whatever is kept under others is let go), and
-// what it fetched before this was here to keep it
+// the page, open: its stamps, all it takes to begin (`core`), and what else
+// it fetched before this was here to keep it. The core first, then the page
+// that asks for it, and only then what older ones were kept with let go: at
+// every moment one whole version opens with no network.
 self.addEventListener('message', (e) => {
-  const { v, r, had } = e.data;
+  const { v, r, core, had } = e.data;
   e.waitUntil(
     (async () => {
       const c = await caches.open(KEPT);
+      const get = async (url) => {
+        if (await c.match(url)) return;
+        const a = await fetch(url);
+        if (!a.ok) throw new Error(`${url}: ${a.status}`);
+        await c.put(url, a);
+      };
+      for (const url of core) await get(url);
+      const home = await fetch(HOME, { cache: 'no-cache' });
+      if (!home.ok || !(await home.clone().text()).includes(`app.js?v=${v}`)) return;
+      await c.put(HOME, home);
       for (const q of await c.keys()) {
         const p = new URL(q.url).searchParams;
         const old = p.has('v') ? p.get('v') !== v : p.has('r') && p.get('r') !== r;
         if (old) await c.delete(q);
       }
-      for (const url of [HOME, ...had]) {
-        if (!(await c.match(url))) await fetch(url).then((a) => put(url, a)).catch(() => {});
-      }
-    })(),
+      for (const url of had) await get(url).catch(() => {});
+    })().catch(() => {}),
   );
 });

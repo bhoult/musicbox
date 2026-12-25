@@ -81,6 +81,12 @@ function mp3(enc, wav) {
   return out;
 }
 
+// group `g` not taken in: said, and why
+function lost(g) {
+  postMessage({ type: 'error', error: `recordings: ${text(x.mb_text(w))}` });
+  postMessage({ type: 'lost', g });
+}
+
 // one message at a time, in order (the first instantiates the module)
 let queue = Promise.resolve();
 onmessage = (e) => {
@@ -189,7 +195,7 @@ async function handle(m) {
       if (m.at === 0) room = x.mb_group_room(w, m.g, m.total);
       if (room) new Int16Array(x.memory.buffer, room + 2 * m.at, m.pcm.length).set(m.pcm);
       if (m.last) {
-        if (!room || !x.mb_group_in(w, m.g)) postMessage({ type: 'error', error: `recordings: ${text(x.mb_text(w))}` });
+        if (!room || !x.mb_group_in(w, m.g)) lost(m.g);
         room = 0;
       }
       break;
@@ -199,7 +205,7 @@ async function handle(m) {
     case 'group': {
       const p = x.mb_group_room(w, m.g, m.pcm.length);
       if (p) new Int16Array(x.memory.buffer, p, m.pcm.length).set(m.pcm);
-      if (!p || !x.mb_group_in(w, m.g)) postMessage({ type: 'error', error: `recordings: ${text(x.mb_text(w))}` });
+      if (!p || !x.mb_group_in(w, m.g)) lost(m.g);
       break;
     }
   }

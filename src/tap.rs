@@ -10,6 +10,50 @@ use crate::time::Instant;
 /// Frames kept (1.4 s at 48 kHz), a power of two.
 const RING: usize = 1 << 16;
 
+/// A piece's sections, as written: how many (0: more than there is room
+/// for, or none yet), and each one's kind (`music::SECTION_NAMES`), bars, and
+/// how much is going on in it (to 255). (No list: the audio thread makes it.)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Plan {
+    pub n: usize,
+    pub secs: [(u8, u16, u8); 32],
+}
+
+impl Plan {
+    pub fn sections(&self) -> &[(u8, u16, u8)] {
+        &self.secs[..self.n]
+    }
+
+    pub fn of(secs: impl ExactSizeIterator<Item = (u8, u16, u8)>) -> Plan {
+        let mut p = Plan::default();
+        if secs.len() <= p.secs.len() {
+            p.n = secs.len();
+            for (to, s) in p.secs.iter_mut().zip(secs) {
+                *to = s;
+            }
+        }
+        p
+    }
+
+    /// As text, for the page (`0.8.90 2.16.255`), and back.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn text(&self) -> String {
+        self.sections().iter().map(|(k, b, e)| format!("{k}.{b}.{e}")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn from_text(s: &str) -> Plan {
+        let mut p = Plan::default();
+        for (to, s) in p.secs.iter_mut().zip(s.split_whitespace()) {
+            let mut n = s.split('.').map(|x| x.parse::<u16>().unwrap_or(0));
+            let mut next = || n.next().unwrap_or(0);
+            *to = (next() as u8, next(), next() as u8);
+            p.n += 1;
+        }
+        p
+    }
+}
+
 /// What is playing, as the displays show it.
 #[derive(Clone, Debug, Default)]
 pub struct Now {
@@ -34,6 +78,7 @@ pub struct Now {
     pub elapsed: f64,
     pub length: f64,
     pub planned: f64,
+    pub plan: Plan,
     /// how the piece playing is made (the browser's buttons)
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub opts: crate::music::Opts,

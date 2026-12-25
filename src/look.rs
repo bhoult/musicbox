@@ -140,6 +140,14 @@ mod tests {
         }
     }
 
+    /// The small text is told from what it is on.
+    #[test]
+    fn faint_text_reads() {
+        for on in [BG, crate::gui::PANEL] {
+            assert!(contrast(crate::gui::FAINT, on) >= 4.5, "{on:06x}: {}", contrast(crate::gui::FAINT, on));
+        }
+    }
+
     #[test]
     fn the_tint_gets_there_and_stays() {
         let mut t = Tint::default();
