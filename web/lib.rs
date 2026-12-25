@@ -138,6 +138,17 @@ pub unsafe extern "C" fn mb_set_opts(w: *mut Web, opts: u32) {
     unsafe { web(w) }.stream.set_opts(music::Opts::from_code(opts));
 }
 
+/// The recordings the music asks for on their way (1): the synthesiser
+/// plays in their place till they are in (0), and the song playing then goes
+/// on where it is on them, from its next bar.
+///
+/// # Safety
+/// `w` is a handle from `mb_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mb_stand_in(w: *mut Web, on: u32) {
+    unsafe { web(w) }.stream.stand_in(on != 0);
+}
+
 /// The listener's effects (`Effects::halves`: reverb, echo and chorus in
 /// `lo`, width, bass and treble in `hi`), from the next frames.
 ///
@@ -518,6 +529,8 @@ pub struct Ui {
     page: Page,
     started: bool,
     text: String,
+    /// asked by the page itself (a media key, a lock screen's buttons)
+    asked: Vec<Action>,
 }
 
 /// The page's side of the music: each action's message for the worker
@@ -726,6 +739,7 @@ pub unsafe extern "C" fn mb_ui_new(
         page,
         started: false,
         text: String::new(),
+        asked: Vec::new(),
     };
     Box::into_raw(Box::new(u))
 }
@@ -918,6 +932,24 @@ pub unsafe extern "C" fn mb_ui_state(u: *mut Ui) -> *const u8 {
     u.text.as_ptr()
 }
 
+/// Asks, at the next frame, what a media key or a lock screen's button does:
+/// stop or play on (0), the next song (1), back (2), `secs` on or back (3),
+/// `secs` into the song (4).
+///
+/// # Safety
+/// `u` is a handle from `mb_ui_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mb_ui_do(u: *mut Ui, what: u32, secs: f64) {
+    unsafe { ui(u) }.asked.extend(match what {
+        0 => Some(Action::Play),
+        1 => Some(Action::Skip),
+        2 => Some(Action::Back),
+        3 => Some(Action::Seek(secs)),
+        4 => Some(Action::SeekTo(secs)),
+        _ => None,
+    });
+}
+
 /// A frame: the keys and clicks since the last one acted on, the window
 /// drawn (`mb_ui_picture`), and what it asks of the page since (a JSON list:
 /// the worker's messages, the clipboard, the title, fullscreen, the
@@ -930,7 +962,7 @@ pub unsafe extern "C" fn mb_ui_frame(u: *mut Ui) -> *const u8 {
     let u = unsafe { ui(u) };
     let Ui { gui, st, now, tap, page, started, .. } = u;
     gui.waiting = !*started;
-    for a in gui.events() {
+    for a in std::mem::take(&mut u.asked).into_iter().chain(gui.events()) {
         match act(a, now, st, page) {
             Some(Action::Copy) => match now.sid {
                 Some(id) => {

@@ -121,6 +121,10 @@ async function handle(m) {
     case 'opts':
       x.mb_set_opts(w, m.code);
       break;
+    // the recordings on their way, the synthesiser playing till they are in
+    case 'standin':
+      x.mb_stand_in(w, m.on ? 1 : 0);
+      break;
     case 'effects':
       x.mb_set_effects(w, m.fx[0], m.fx[1]);
       break;

@@ -16818,6 +16818,14 @@ struct Mix {
     /// how the music is to be made (set from outside): when it changes, the
     /// piece playing is made again from its start, the new way
     opts: Opts,
+    /// the recordings `opts` asks for are on their way (a page fetching
+    /// them): the synthesiser plays till they are in
+    standing: bool,
+    /// they have come (or were let go, others on their way): the piece
+    /// playing goes over at a bar line, where it is rather than from its start
+    placed: bool,
+    /// the bar last weighed for that (its start), and whether it may end in it
+    weighed: (f64, bool),
     /// a song, or a point in the one playing, to go to at once (set from
     /// outside)
     go: Option<Go>,
@@ -16873,6 +16881,9 @@ impl Mix {
             export: 0,
             exported: 0,
             opts,
+            standing: false,
+            placed: false,
+            weighed: (-1.0, false),
             go: None,
             effects: Effects::default(),
             hist: Vec::new(),
@@ -16898,7 +16909,66 @@ impl Mix {
         canon(self.want) != self.cur.genre
             || self.skip != self.skipped
             || self.replay != self.replayed
-            || self.opts != self.cur.opts
+            || self.made() != self.cur.opts
+    }
+
+    /// How the music is made now: as asked, or on the synthesiser while its
+    /// recordings are on their way.
+    fn made(&self) -> Opts {
+        if self.standing { Opts { voices: Voices::Synth, ..self.opts } } else { self.opts }
+    }
+
+    /// Its recordings on their way, or in: either way the piece playing goes
+    /// on in its place.
+    fn stand_in(&mut self, on: bool) {
+        self.placed |= self.standing != on;
+        self.weighed.0 = -1.0;
+        self.standing = on;
+    }
+
+    /// `opts`, or the way asked for that they stand in for (till the piece
+    /// has gone over).
+    fn asked_opts(&self, opts: Opts) -> Opts {
+        let stands = (self.standing || self.placed) && opts == Opts { voices: Voices::Synth, ..self.opts };
+        if stands { self.opts } else { opts }
+    }
+
+    /// `id` as it was asked for (a piece played while its recordings were
+    /// on their way is that piece still).
+    fn asked_id(&self, id: SongId) -> SongId {
+        SongId { opts: self.asked_opts(id.opts), ..id }
+    }
+
+    /// Whether all that waits is the piece playing going over to its
+    /// recordings.
+    fn only_placed(&self) -> bool {
+        let made = self.made();
+        self.placed
+            && canon(self.want) == self.cur.genre
+            && self.skip == self.skipped
+            && self.replay == self.replayed
+            && Opts { voices: self.cur.opts.voices, ..made } == self.cur.opts
+    }
+
+    /// Whether the piece playing can go over to its recordings at its next
+    /// bar line: where the two have the same chords, or a section begins (in
+    /// some genres what a piece is played on has its say in its chords, and
+    /// a section is where others may come). Asked once a bar.
+    fn may_go_over(&mut self) -> bool {
+        let bar = self.cur.cur.0;
+        if self.weighed.0 != bar {
+            let s = &self.cur.song;
+            let ends = s.plan.get(s.sec).is_none_or(|x| s.sec_bar >= x.bars);
+            let there = (self.cur.pos - s.piece_t0) / SR as f64 + 0.01;
+            // (the bar to come, as each has it)
+            let alike = || {
+                let chords = |e: Option<Engine>| e.map(|e| e.song.bar_chords());
+                chords(self.cur.seek(there)) == chords(self.cur.remake(self.made()).seek(there))
+            };
+            // (after its last bar comes another piece: that one, from its second)
+            self.weighed = (bar, !s.piece_over() && (ends || alike()));
+        }
+        self.weighed.1
     }
 
     /// What was asked for, to switch to: the piece playing again from its
@@ -16906,13 +16976,24 @@ impl Mix {
     /// be made another way), else a new engine.
     fn incoming(&mut self) -> Engine {
         let again = canon(self.want) == self.cur.genre && self.skip == self.skipped;
+        let place = std::mem::take(&mut self.placed) && self.replay == self.replayed;
         // presses before now are this piece's; one during the crossfade
         // skips (or replays) the piece coming in
         self.skipped = self.skip;
         self.replayed = self.replay;
         if again {
-            if self.opts != self.cur.opts {
-                return self.cur.remake(self.opts);
+            let made = self.made();
+            if made != self.cur.opts {
+                let e = self.cur.remake(made);
+                if place && (Opts { voices: self.cur.opts.voices, ..made }) == self.cur.opts {
+                    // the bar it is at (a little into it: the two count the
+                    // same bars, to a rounding)
+                    let at = (self.cur.t as f64 - self.cur.song.piece_t0) / SR as f64;
+                    if let Some(there) = e.seek(at + 0.01) {
+                        return there;
+                    }
+                }
+                return e;
             }
             if let Some(e) = self.cur.replay() {
                 return e;
@@ -16921,7 +17002,7 @@ impl Mix {
         self.switches += 1;
         let seed = self.seed.wrapping_add(self.switches.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         self.begun += self.cur.song.log.len() as u64;
-        let mut e = Engine::with(self.want, seed, self.opts);
+        let mut e = Engine::with(self.want, seed, self.made());
         e.run = self.switches;
         e.song.length = self.length;
         e
@@ -16953,7 +17034,8 @@ impl Mix {
                     self.begun += self.cur.song.log.len() as u64;
                 }
                 let kept = self.hist.iter().rev().find_map(|(h, snap)| {
-                    snap.as_ref().filter(|_| h.same(&id) && h.opts == id.opts && h.length == id.length)
+                    snap.as_ref()
+                        .filter(|e| h.same(&id) && e.opts == self.made() && h.opts == id.opts && h.length == id.length)
                 });
                 let e = match kept {
                     Some(snap) => {
@@ -16961,7 +17043,7 @@ impl Mix {
                         e.snap = Some(snap.clone());
                         e
                     }
-                    None => Engine::at(&id),
+                    None => Engine::at(&SongId { opts: self.made(), ..id }),
                 };
                 (e, FADE)
             }
@@ -16985,7 +17067,7 @@ impl Mix {
     fn note_song(&mut self) {
         let e = self.next.as_ref().unwrap_or(&self.cur);
         let Some(snap) = e.snap.as_ref() else { return };
-        let id = e.id();
+        let id = self.asked_id(e.id());
         let near = |k: Option<usize>, h: &[(SongId, Option<Box<Engine>>)]| {
             k.filter(|&k| h.get(k).is_some_and(|x| x.0.same(&id)))
         };
@@ -16995,7 +17077,8 @@ impl Mix {
         match at {
             Some(k) => {
                 self.pos = k;
-                if self.hist[k].0 != id {
+                // (the same song on its recordings, now that they are in)
+                if self.hist[k].0 != id || self.hist[k].1.as_ref().is_some_and(|h| h.opts != snap.opts) {
                     self.hist[k] = (id, Some(snap.clone()));
                 }
             }
@@ -17051,22 +17134,32 @@ impl Mix {
             if self.next.is_none() {
                 if !self.asked() {
                     self.at = None;
+                    self.placed = false;
                 } else {
                     let at = match self.at {
                         Some(a) => a,
                         // on a block's start (here, at a block's start, a
                         // whole number of them on), so that the new engine's
                         // blocks are as they are made from its id
+                        // (going over to its recordings: a bar's own start)
+                        None if self.only_placed() => {
+                            let next = self.cur.pos.ceil() as u64;
+                            if self.may_go_over() {
+                                self.at = Some(next);
+                            }
+                            next.max(self.cur.t + 1)
+                        }
                         None => {
                             let to = self.cur.switch_point().saturating_sub(self.cur.t);
                             *self.at.insert(self.cur.t + to.div_ceil(BLOCK as u64) * BLOCK as u64)
                         }
                     };
                     if self.cur.t >= at {
+                        let placed = self.only_placed();
                         self.next = Some(self.incoming());
                         self.cur.done = true;
                         self.fade = 0;
-                        self.fade_len = FADE;
+                        self.fade_len = if placed { SEEK_FADE } else { FADE };
                         self.at = None;
                     } else {
                         n = n.min((at - self.cur.t) as usize);
@@ -17115,7 +17208,7 @@ impl Mix {
         let (bpm, root, mode, meter) = s.log.last().copied().unwrap_or((s.bpm, s.root, s.mode, ""));
         let sec = s.plan.get(s.sec).copied();
         let tuned = parts(e.genre).0 != INDONESIAN;
-        let sid = e.snap.is_some().then(|| e.id());
+        let sid = e.snap.is_some().then(|| self.asked_id(e.id()));
         let here = self.hist.get(self.pos).filter(|h| sid.is_some_and(|i| h.0.same(&i)));
         Now {
             id: e.genre,
@@ -17132,7 +17225,7 @@ impl Mix {
             length: self.length,
             planned: s.plan.iter().map(|x| x.bars as f64).sum::<f64>() * s.bar_steps() as f64 * s.step_len()
                 / SR as f64,
-            opts: e.opts,
+            opts: self.asked_opts(e.opts),
             sid,
             back: here.and(self.pos.checked_sub(1)).and_then(|k| self.hist.get(k)).map(|h| h.0),
             fwd: here.and_then(|_| self.hist.get(self.pos + 1)).map(|h| h.0),
@@ -17771,6 +17864,17 @@ impl Stream {
 
     pub fn set_opts(&mut self, opts: Opts) {
         self.mix.opts = opts;
+        // (a song about to be gone to as well: this was asked after it)
+        if let Some(Go::Song(id)) = &mut self.mix.go {
+            id.opts = opts;
+        }
+    }
+
+    /// The recordings the music asks for on their way: the synthesiser plays
+    /// in their place till they are in (`false`), and the song playing then
+    /// goes on where it is on them.
+    pub fn stand_in(&mut self, on: bool) {
+        self.mix.stand_in(on);
     }
 
     pub fn set_effects(&mut self, e: Effects) {
@@ -18218,6 +18322,99 @@ mod tests {
     fn playing(m: &Mix) -> (Engine, SongId) {
         let e = m.next.as_ref().unwrap_or(&m.cur);
         ((**e.snap.as_ref().expect("begun")).clone(), e.id())
+    }
+
+    /// A song begun on the synthesiser goes over to its recordings where it
+    /// is: the same song at the same time, in every genre, its bars and key
+    /// those the recordings' own have.
+    #[test]
+    #[ignore = "installs the recorded instruments process-wide: run it alone"]
+    fn recordings_that_come_take_a_song_over_in_place() {
+        if !samples::load_now() {
+            return;
+        }
+        for g in 0..GENRES.len() {
+            for (seed, varied) in [(22, true), (21, false), (26, true)] {
+                let opts = Opts { varied, ..Opts::default() };
+                let mut m = Mix::with(g, seed, Opts { voices: Voices::Synth, ..opts });
+                m.stand_in(true);
+                m.opts = opts;
+                play(&mut m, 9.0);
+                let was = m.now();
+                let id = was.sid.expect("begun");
+                assert_eq!((id.opts, m.cur.opts.voices), (opts, Voices::Synth), "{}", name(g));
+                assert_eq!(m.hist.len(), 1);
+                m.stand_in(false);
+                // (its next bar line, or its next section's first)
+                let mut waited = 0.0;
+                while m.cur.opts != opts {
+                    let before = m.now().elapsed;
+                    play(&mut m, 0.05);
+                    waited += 0.05;
+                    let gone = m.now().elapsed - before;
+                    assert_eq!((m.now().sid, m.now().opts), (Some(id), opts), "{}", name(g));
+                    assert!((0.0..0.2).contains(&gone), "{}: {gone} s in a moment", name(g));
+                    assert!(waited < 60.0, "{}: never", name(g));
+                }
+                let now = m.now();
+                assert_eq!((now.sid, now.piece, now.key, now.mode), (Some(id), was.piece, was.key, was.mode), "{}", name(g));
+                assert!((now.bpm - was.bpm).abs() < 1e-6, "{}", name(g));
+                assert_eq!((m.hist.len(), m.hist[0].0), (1, id));
+                assert_eq!(m.hist[0].1.as_ref().expect("kept").opts, opts, "{}", name(g));
+                // the same music: its section and its bar in it; and its
+                // chords, or a section's start
+                let voiced = |v: Voices| Engine::at(&SongId { opts: Opts { voices: v, ..opts }, ..id }).seek(now.elapsed);
+                let (a, b) = (voiced(Voices::Synth).expect("begun"), voiced(Voices::Recorded).expect("begun"));
+                assert_eq!((a.song.sec, a.song.sec_bar), (b.song.sec, b.song.sec_bar), "{}", name(g));
+                let first = m.cur.song.sec_bar <= 1;
+                assert!(first || a.song.bar_chords() == b.song.bar_chords(), "{}", name(g));
+                // where the song has its bars, made on its recordings
+                let own = Engine::at(&id).seek(now.elapsed).expect("begun");
+                let (at, len) = m.cur.cur;
+                assert!((at - own.cur.0).abs() < 2.0 && (len - own.cur.1).abs() < 2.0, "{}: {at} {:?}", name(g), own.cur);
+            }
+        }
+    }
+
+    /// A song to go to made another way before it is gone to: the way asked
+    /// last (a page whose recordings will not load asks the two together).
+    #[test]
+    fn a_setting_after_a_song_is_the_settings_song() {
+        let mut s = Stream::new(SKA, 5, SYNTH);
+        s.go(SongId { music: POLKA, seed: 3, run: 0, song: 1, length: 0.0, opts: Opts::default(), exact: true });
+        s.set_opts(SYNTH);
+        s.render(&mut vec![0.0; 2 * CHUNK]);
+        assert_eq!(s.now().sid.map(|i| (i.music, i.opts)), Some((POLKA, SYNTH)));
+    }
+
+    /// While its recordings are on their way, a song asked for, a skip or a
+    /// setting changed is played at once on the synthesiser, under the ids
+    /// they have on them; stopped, nothing sounds when they come.
+    #[test]
+    fn a_stand_in_does_as_asked() {
+        let opts = Opts::default();
+        let mut m = Mix::with(SKA, 5, Opts { voices: Voices::Synth, ..opts });
+        m.stand_in(true);
+        m.opts = opts;
+        play(&mut m, 1.0);
+        m.skip += 1;
+        play(&mut m, 5.0);
+        let id = m.now().sid.expect("begun");
+        assert_eq!((id.run, id.opts), (1, opts));
+        m.go = Some(Go::Song(SongId { music: POLKA, seed: 3, run: 0, song: 1, length: 0.0, opts, exact: true }));
+        play(&mut m, 3.0);
+        assert_eq!(m.now().sid.map(|i| (i.music, i.opts)), Some((POLKA, opts)));
+        assert_eq!(m.cur.opts.voices, Voices::Synth);
+        m.run = false;
+        play(&mut m, 0.5);
+        let at = m.now().elapsed;
+        m.stand_in(false);
+        let mut buf = vec![1.0; 2 * CHUNK];
+        m.render(&mut buf);
+        assert!(buf.iter().all(|&x| x == 0.0));
+        assert_eq!(m.cur.opts, opts);
+        let there = m.now().elapsed;
+        assert!(there <= at + 0.02 && there > at - 3.0, "{there} for {at}");
     }
 
     #[test]

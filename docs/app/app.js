@@ -48,6 +48,15 @@ const cur = { primary: 0, drums: null, opts: 0 };
 let started = false;
 let ready = null;
 let isReady = null;
+// the recordings the music asks for on their way, the synthesiser playing
+// till they are in; whether any music has been set playing; and which was
+// asked for last
+let standing = false;
+let sounding = false;
+let asked = 0;
+// how long the first music waits for its recordings before the synthesiser
+// begins it (kept by the browser from another visit, most come in time)
+const GRACE = 1500;
 // a song asked for (the address's, or played) before the music began
 let goAsked = false;
 
@@ -348,6 +357,47 @@ function perform(a) {
   chain = chain.then(() => ready).then(() => toWorker(a)).catch((e) => say(String(e.message ?? e), 'error'));
 }
 
+function stand(on) {
+  if (standing === on) return;
+  standing = on;
+  worker.postMessage({ type: 'standin', on });
+}
+
+// Music set playing (`play`) once what it is played on is in (`got`: a
+// promise of how it can be made after all). The first music does not wait
+// long: the synthesiser begins it, and it goes over to its recordings where
+// it is when they come. What is asked while that lasts is played so too.
+async function bring(code, got, play) {
+  const mine = ++asked;
+  const settle = (c) => {
+    cur.opts = c;
+    if (c !== code) worker.postMessage({ type: 'opts', code: c });
+    stand(false);
+  };
+  if (voicesOf(code) !== 'synth' && (standing || !sounding)) {
+    const soon = !standing && (await Promise.race([got.then(() => true), new Promise((r) => setTimeout(r, GRACE, false))]));
+    if (!soon) {
+      stand(true);
+      cur.opts = code;
+      play();
+      sounding = true;
+      say('on the synthesiser till the recordings are in');
+      got.then(
+        (c) => mine === asked && settle(c),
+        (e) => {
+          say(String(e.message ?? e), 'error');
+          if (mine === asked) settle(onSynth(code));
+        },
+      );
+      return;
+    }
+  }
+  const c = await got;
+  play();
+  sounding = true;
+  settle(c);
+}
+
 async function toWorker(a) {
   switch (a.do) {
     case 'skip':
@@ -370,24 +420,22 @@ async function toWorker(a) {
       return exportSong();
     case 'genre': {
       Object.assign(cur, { primary: a.primary, drums: a.drums < 0 ? null : a.drums });
-      if (voicesOf(cur.opts) !== 'synth') await loadRecordings(cur.primary, cur.drums).catch(() => {});
-      worker.postMessage({ type: 'genre', primary: a.primary, drums: a.drums < 0 ? null : a.drums });
-      return;
+      const code = cur.opts;
+      const got = voicesOf(code) === 'synth' ? Promise.resolve() : loadRecordings(cur.primary, cur.drums).catch(() => {});
+      return bring(
+        code,
+        got.then(() => code),
+        () => worker.postMessage({ type: 'genre', primary: a.primary, drums: a.drums < 0 ? null : a.drums }),
+      );
     }
     case 'opts': {
-      const code = await fetched(cur.primary, cur.drums, a.code);
-      cur.opts = code;
-      worker.postMessage({ type: 'opts', code });
-      return;
+      if (a.code & 2) await loadTunes();
+      return bring(a.code, fetched(cur.primary, cur.drums, a.code), () => worker.postMessage({ type: 'opts', code: a.code }));
     }
     case 'go': {
       Object.assign(cur, { primary: a.primary, drums: a.drums < 0 ? null : a.drums });
-      const code = await fetched(cur.primary, cur.drums, a.opts);
-      cur.opts = code;
-      worker.postMessage({ type: 'go', text: a.id });
-      // (no recordings to be had: the synthesiser's instruments after all)
-      if (code !== a.opts) worker.postMessage({ type: 'opts', code });
-      return;
+      if (a.opts & 2) await loadTunes();
+      return bring(a.opts, fetched(cur.primary, cur.drums, a.opts), () => worker.postMessage({ type: 'go', text: a.id }));
     }
   }
 }
@@ -562,9 +610,10 @@ async function fetchRecordings(primary, drums) {
   if (!todo.length) return;
   // a phone's memory: with these it would hold too much, so everything is
   // let go and what the music now needs fetched again (the browser kept
-  // the files; what was playing falls quiet till it is in)
+  // the files; what was playing goes on on the synthesiser till it is in)
   const held = (gs) => gs.reduce((a, g) => a + rec.index.groups[g].lite, 0);
   if (LITE && held([...rec.have]) + held(todo) > LITE_MOST && [...rec.have].some((g) => !need.includes(g))) {
+    stand(true);
     worker.postMessage({ type: 'forget' });
     rec.have.clear();
     todo = need;
@@ -578,7 +627,8 @@ async function fetchRecordings(primary, drums) {
   try {
     await sendGroups(todo, worker, (n) => {
       loading(n, todo.length);
-      say(`loading recordings: ${n} of ${of}`);
+      // (with music playing, the song's own line is left to be read)
+      if (!standing) say(`loading recordings: ${n} of ${of}`);
     });
   } finally {
     loading(0, 0);
@@ -677,6 +727,113 @@ function makeExporter() {
   return ex;
 }
 
+// ---- the media keys, and the controls a phone's lock screen (or the
+// desktop's) shows for what plays: a browser gives them to a page with an
+// audio element playing, so a silent one plays with the music
+
+const media = { silence: null, title: '', state: '', from: 0, at: 0, span: 0 };
+
+// ten seconds of silence (8-bit, one channel, 8 kHz)
+function silence() {
+  const n = 80000;
+  const b = new Uint8Array(44 + n).fill(128, 44);
+  const v = new DataView(b.buffer);
+  const text = (at, s) => [...s].forEach((c, i) => (b[at + i] = c.charCodeAt(0)));
+  text(0, 'RIFF');
+  v.setUint32(4, 36 + n, true);
+  text(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true);
+  v.setUint32(28, 8000, true);
+  v.setUint16(32, 1, true);
+  v.setUint16(34, 8, true);
+  text(36, 'data');
+  v.setUint32(40, n, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+
+function beginMedia() {
+  const s = navigator.mediaSession;
+  if (!s) return;
+  media.silence = Object.assign(new Audio(silence()), { loop: true });
+  media.silence.play().catch(() => {});
+  // (the window acts on it at once: its frames stop while it is hidden)
+  const ask = (what, secs = 0) => {
+    ui.mb_ui_do(u, what, secs);
+    step();
+  };
+  const turn = (on) => {
+    if (on && audio.state !== 'running') audio.resume().catch(() => {});
+    if (uiState().playing !== on) ask(0);
+  };
+  const does = {
+    play: () => turn(true),
+    pause: () => turn(false),
+    stop: () => turn(false),
+    nexttrack: () => ask(1),
+    previoustrack: () => ask(2),
+    seekforward: (d) => ask(3, d.seekOffset || 10),
+    seekbackward: (d) => ask(3, -(d.seekOffset || 10)),
+    seekto: (d) => ask(4, d.seekTime),
+  };
+  for (const [k, f] of Object.entries(does)) {
+    try {
+      s.setActionHandler(k, f);
+    } catch {}
+  }
+}
+
+// what plays, told when it changes (and where in the song it is, when that
+// is not where it would have come to)
+function tellMedia() {
+  const [s, n] = [navigator.mediaSession, st.now];
+  if (!s || !n?.sid) return;
+  const [music, drums] = n.sid.split('.')[0].split('+');
+  const title = `${music}${drums ? ` with ${drums} drums` : ''}, song ${n.piece}`;
+  if (title !== media.title && window.MediaMetadata) {
+    media.title = title;
+    const artwork = [192, 512].map((x) => ({ src: `icon-${x}.png`, sizes: `${x}x${x}`, type: 'image/png' }));
+    s.metadata = new MediaMetadata({ title, artist: 'musicbox', album: n.sid, artwork });
+  }
+  const state = n.stopped ? 'paused' : 'playing';
+  if (state !== media.state) {
+    media.state = s.playbackState = state;
+    if (n.stopped) media.silence?.pause();
+    else media.silence?.play().catch(() => {});
+  }
+  const span = n.length || n.planned || 0;
+  const t = performance.now() / 1000;
+  const due = media.at + (n.stopped ? 0 : t - media.from);
+  if (span && (span !== media.span || Math.abs(due - n.elapsed) > 1)) {
+    Object.assign(media, { span, at: n.elapsed, from: t });
+    try {
+      s.setPositionState({ duration: Math.max(span, n.elapsed), position: n.elapsed, playbackRate: 1 });
+    } catch {}
+  }
+}
+
+// ---- what was fetched kept for the next visit, and for one with no
+// network (sw.js); `?fresh` in the address has it all let go
+
+async function keepFiles() {
+  const sw = navigator.serviceWorker;
+  if (!sw) return;
+  if (ASKED.has('fresh')) {
+    for (const r of await sw.getRegistrations()) if (r.scope === new URL('./', location).href) await r.unregister();
+    await caches.delete('musicbox');
+    return;
+  }
+  await sw.register('sw.js');
+  const { active } = await sw.ready;
+  const had = performance
+    .getEntriesByType('resource')
+    .map((e) => e.name)
+    .filter((n) => n.startsWith(new URL('app/', location).href) || n.startsWith(new URL(SAMPLES, location).href));
+  active.postMessage({ v: STAMPS.get('v'), r: STAMPS.get('r'), had });
+}
+
 // ---- the window opened, and the music begun (the browser plays nothing
 // until a key or a click asks it to)
 
@@ -711,6 +868,7 @@ async function open() {
   if (asked) withText(asked, (p, n) => x.mb_ui_go(u, p, n));
   ready = new Promise((r) => (isReady = r));
   requestAnimationFrame(frame);
+  keepFiles().catch(() => {});
 }
 
 // the music begun, once: true when the window is open to take the key or
@@ -734,6 +892,7 @@ async function begin() {
   // handled: a phone lets sound begin only then (and plays it as music,
   // whatever its ring switch says, where it can be told to)
   ctx.resume().catch(() => {});
+  beginMedia();
   try {
     if (navigator.audioSession) navigator.audioSession.type = 'playback';
   } catch {}
@@ -751,6 +910,7 @@ async function begin() {
   node.port.onmessage = (e) => {
     st.now = JSON.parse(e.data.now);
     withText(e.data.now, (p, n) => ui.mb_ui_now(u, p, n));
+    tellMedia();
     // the song's id in the address, to copy as a link
     if (st.now.sid && st.now.sid !== st.sid) {
       st.sid = st.now.sid;
@@ -765,8 +925,7 @@ async function begin() {
       else if (e.data.type === 'error') say(e.data.error, 'error');
     };
   });
-  // silent till the first song is ready: its recordings fetched, then it
-  // made again on them (on the synthesiser when they will not load)
+  // silent till the first song is ready to begin (`bring`)
   Object.assign(cur, { primary: s.primary, drums: s.drums < 0 ? null : s.drums });
   const init = {
     type: 'init',
@@ -782,10 +941,11 @@ async function begin() {
   node.port.postMessage({ port: ch.port2 }, [ch.port2]);
   st.genres = await genres;
   if (!goAsked) {
-    const code = await fetched(cur.primary, cur.drums, s.opts);
-    cur.opts = code;
-    worker.postMessage({ type: 'opts', code });
-    worker.postMessage({ type: 'playing', on: s.playing });
+    if (s.opts & 2) await loadTunes();
+    await bring(s.opts, fetched(cur.primary, cur.drums, s.opts), () => {
+      worker.postMessage({ type: 'opts', code: s.opts });
+      worker.postMessage({ type: 'playing', on: s.playing });
+    });
   }
   isReady();
 }
