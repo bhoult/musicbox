@@ -819,6 +819,8 @@ pub struct Sampler {
     z: [u32; MAXZ],
     pos: [f64; MAXZ],
     live: [bool; MAXZ],
+    /// in its loop's crossfade (finished, though the note is let go)
+    cross: [bool; MAXZ],
     env: f32,
     hold: u32,
     dec: f32,
@@ -859,6 +861,7 @@ pub const SAMPLER: Sampler = Sampler {
     z: [0; MAXZ],
     pos: [0.0; MAXZ],
     live: [false; MAXZ],
+    cross: [false; MAXZ],
     env: 1.0,
     hold: 0,
     dec: 1.0,
@@ -968,7 +971,7 @@ impl Sampler {
                 continue;
             }
             let step = ((((pitch - z.root) * z.scale + z.tune) / 12.0).exp2() * z.rate).clamp(1e-3, 64.0) as f64;
-            let looping = self.loops && (z.mode == 1 || (z.mode == 3 && gate));
+            let looping = self.loops && (z.mode == 1 || (z.mode == 3 && (gate || self.cross[k])));
             let (ls, le) = (z.ls as f64, z.le as f64);
             let end = (z.len - 1) as f64;
             let fade = 1.0 / (END_FADE * step);
@@ -1049,6 +1052,7 @@ impl Sampler {
                 at += 1;
             }
             self.pos[k] = pos;
+            self.cross[k] = looping && xf > 0.0 && pos >= xs && pos < le;
             any |= self.live[k];
         }
         let life = &mut self.life;

@@ -827,6 +827,8 @@ impl Voice {
             // the output carried over the jump to the new source (no click;
             // a sample restarts from its beginning)
             self.fix = p.ks > 0.0 || sampled || kind(p) != kind(&self.p);
+            // (its tone from the new note alone, not from one long gone)
+            self.tone_z = [0.0; 2];
         }
         self.p = *p;
         self.on = true;
@@ -1248,6 +1250,10 @@ struct Drum {
     sm: Sampler,
     sg: f32,
     sgc: f32,
+    /// what it last gave, and what is left of the hit it cut off (dying
+    /// away over the new one: no click)
+    last: [f32; 2],
+    off: [f32; 2],
 }
 
 const DRUMV: Drum = Drum {
@@ -1274,6 +1280,8 @@ const DRUMV: Drum = Drum {
     sm: SAMPLER,
     sg: 1.0,
     sgc: 1.0,
+    last: [0.0; 2],
+    off: [0.0; 2],
 };
 
 impl Drum {
@@ -1288,7 +1296,10 @@ impl Drum {
         for m in mph.iter_mut() {
             *m = n.next() * 0.5 + 0.5;
         }
+        let off = if self.on { self.last } else { [0.0; 2] };
         *self = Drum {
+            off,
+            last: off,
             on: true,
             kind,
             p: *p,
@@ -1318,6 +1329,16 @@ impl Drum {
         self.sgc = t60(0.012);
     }
 
+    /// A sample of it into `o`, after what is left of the hit before it.
+    #[inline(always)]
+    fn give(&mut self, o: &mut [f32; 2], x: [f32; 2]) {
+        for c in 0..2 {
+            self.last[c] = x[c] + self.off[c];
+            self.off[c] *= 0.99;
+            o[c] += self.last[c];
+        }
+    }
+
     fn render(&mut self, buf: &mut [[f32; 2]], bank: Option<&Bank>) {
         let p = self.p;
         if self.sm.n > 0 {
@@ -1334,8 +1355,7 @@ impl Drum {
                         r = soft(r * (1.0 + p.drive));
                     }
                     self.sg *= self.sgc;
-                    o[0] += l * g * self.sg;
-                    o[1] += r * g * self.sg;
+                    self.give(o, [l * g * self.sg, r * g * self.sg]);
                 }
                 self.t += chunk.len() as u32;
             }
@@ -1393,8 +1413,7 @@ impl Drum {
             if p.drive > 0.0 {
                 x = soft(x * (1.0 + p.drive));
             }
-            o[0] += x * g;
-            o[1] += x * g;
+            self.give(o, [x * g; 2]);
             self.t += 1;
         }
         if self.ta <= 1e-5 && self.na <= 1e-5 && self.t >= clap_end {
@@ -2633,7 +2652,7 @@ impl Synth {
     fn new(genre: usize) -> Synth {
         // voices per channel (tonal, drums)
         const POOL: [(usize, usize); NCH] =
-            [(0, 2), (0, 4), (0, 4), (0, 4), (0, 2), (2, 0), (16, 0), (8, 0), (4, 0), (8, 0), (16, 0), (6, 0), (0, 0)];
+            [(0, 2), (0, 4), (0, 4), (0, 4), (0, 4), (2, 0), (16, 0), (8, 0), (4, 0), (8, 0), (16, 0), (6, 0), (0, 0)];
         // the room: a mix's between its two genres'
         let room = |g: usize| match g {
             AMBIENT => 1.35,
