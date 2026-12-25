@@ -16831,6 +16831,11 @@ struct Mix {
     placed: bool,
     /// the bar last weighed for that (its start), and whether it may end in it
     weighed: (f64, bool),
+    /// whether `at` is that bar line (no more, once more than that is asked)
+    over: bool,
+    /// the piece playing made the way it is to go over to, and which it is
+    /// (its run, its place in it, its length, how it is made): made once
+    remade: Option<((u64, usize, u64, Opts), Engine)>,
     /// a song, or a point in the one playing, to go to at once (set from
     /// outside)
     go: Option<Go>,
@@ -16889,6 +16894,8 @@ impl Mix {
             standing: false,
             placed: false,
             weighed: (-1.0, false),
+            over: false,
+            remade: None,
             go: None,
             effects: Effects::default(),
             hist: Vec::new(),
@@ -16966,14 +16973,26 @@ impl Mix {
             let ends = s.plan.get(s.sec).is_none_or(|x| s.sec_bar >= x.bars);
             let there = (self.cur.pos - s.piece_t0) / SR as f64 + 0.01;
             // (the bar to come, as each has it)
-            let alike = || {
-                let chords = |e: Option<Engine>| e.map(|e| e.song.bar_chords());
-                chords(self.cur.seek(there)) == chords(self.cur.remake(self.made()).seek(there))
-            };
             // (after its last bar comes another piece: that one, from its second)
-            self.weighed = (bar, !s.piece_over() && (ends || alike()));
+            let may = !s.piece_over()
+                && (ends || {
+                    let chords = |e: Option<Engine>| e.map(|e| e.song.bar_chords());
+                    chords(self.cur.seek(there)) == chords(self.remade().seek(there))
+                });
+            self.weighed = (bar, may);
         }
         self.weighed.1
+    }
+
+    /// The piece playing made again as it is to be made now (`Engine::remake`,
+    /// which composes every piece before it: kept from bar to bar).
+    fn remade(&mut self) -> &Engine {
+        let piece = self.cur.snap.as_ref().map_or(1, |s| s.song.log.len());
+        let of = (self.cur.run, piece, self.cur.song.length.to_bits(), self.made());
+        if self.remade.as_ref().is_none_or(|(was, _)| *was != of) {
+            self.remade = Some((of, self.cur.remake(of.3)));
+        }
+        &self.remade.as_ref().expect("made").1
     }
 
     /// What was asked for, to switch to: the piece playing again from its
@@ -16989,7 +17008,8 @@ impl Mix {
         if again {
             let made = self.made();
             if made != self.cur.opts {
-                let e = self.cur.remake(made);
+                self.remade();
+                let e = self.remade.take().expect("made").1;
                 if place && (Opts { voices: self.cur.opts.voices, ..made }) == self.cur.opts {
                     // the bar it is at (a little into it: the two count the
                     // same bars, to a rounding)
@@ -17130,6 +17150,11 @@ impl Mix {
                     e.steady = false;
                 }
                 e.song.length = self.length;
+                // (what was weighed was the piece as long as it was)
+                self.weighed.0 = -1.0;
+                if std::mem::take(&mut self.over) {
+                    self.at = None;
+                }
             }
         }
         let frames = out.len() / 2;
@@ -17140,7 +17165,12 @@ impl Mix {
                 if !self.asked() {
                     self.at = None;
                     self.placed = false;
+                    self.remade = None;
                 } else {
+                    // (more asked since: at its own moment, not that bar line)
+                    if self.over && !self.only_placed() {
+                        (self.at, self.over) = (None, false);
+                    }
                     let at = match self.at {
                         Some(a) => a,
                         // on a block's start (here, at a block's start, a
@@ -17150,7 +17180,7 @@ impl Mix {
                         None if self.only_placed() => {
                             let next = self.cur.pos.ceil() as u64;
                             if self.may_go_over() {
-                                self.at = Some(next);
+                                (self.at, self.over) = (Some(next), true);
                             }
                             next.max(self.cur.t + 1)
                         }
@@ -17165,7 +17195,7 @@ impl Mix {
                         self.cur.done = true;
                         self.fade = 0;
                         self.fade_len = if placed { SEEK_FADE } else { FADE };
-                        self.at = None;
+                        (self.at, self.over) = (None, false);
                     } else {
                         n = n.min((at - self.cur.t) as usize);
                     }
@@ -18428,6 +18458,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A skip while a piece waits for the bar line it goes over at does not
+    /// wait for it, and a new length has it weighed again; the piece made the
+    /// other way is made once, not at every bar.
+    #[test]
+    fn what_is_asked_meanwhile_does_not_wait_to_go_over() {
+        let waiting = |g: usize| {
+            let mut m = Mix::with(g, 22, SYNTH);
+            m.stand_in(true);
+            m.opts = SYNTH;
+            play(&mut m, 9.0);
+            // (another way of making it, with no recordings to hand)
+            (m.opts, m.placed, m.standing) = (Opts { voices: Voices::Net, ..SYNTH }, true, false);
+            m.weighed.0 = -1.0;
+            while !m.over {
+                play(&mut m, 0.01);
+                assert!(m.now().elapsed < 60.0, "never");
+            }
+            m
+        };
+        let mut m = waiting(CELTIC);
+        let bar = m.at.expect("a bar line");
+        m.skip += 1;
+        m.render(&mut [0.0; 2 * BLOCK]);
+        assert!(!m.over && (m.next.is_some() || m.at.is_some_and(|a| a < bar + BLOCK as u64)), "{:?} {bar}", m.at);
+        let mut m = waiting(CELTIC);
+        let made = m.remade.as_ref().map(|r| r.0);
+        m.length = 90.0;
+        m.render(&mut [0.0; 2 * BLOCK]);
+        m.remade();
+        assert_ne!(m.remade.as_ref().map(|r| r.0), made);
+        assert_eq!(m.remade().song.length, 90.0);
     }
 
     /// A song to go to made another way before it is gone to: the way asked
